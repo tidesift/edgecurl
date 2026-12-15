@@ -100,7 +100,10 @@ fn hex_u64_and_hex_u128_roundtrips() {
 fn core_ids_timestamps_and_thin_vec_niche() {
   assert_eq!(size_of::<ThinVec<u64>>(), size_of::<usize>());
   assert_eq!(size_of::<Option<ThinVec<u64>>>(), size_of::<usize>());
-  assert_eq!(Empty::default(), Empty);
+  fn default_of<T: Default>() -> T {
+    T::default()
+  }
+  assert_eq!(default_of::<Empty>(), Empty);
 
   let cid: ContractId = "30000001".parse().unwrap();
   assert_eq!(cid.get(), 30_000_001);
