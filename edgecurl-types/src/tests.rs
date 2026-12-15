@@ -419,15 +419,29 @@ mod alloc_tests {
     let missing = ApiResponse::<u64>::err(ResponseCode::Success, None);
     assert_eq!(missing.into_data(), Err(EnvelopeError::MissingData));
 
-    let items = ThinVec::from([1_u32, 2, 3]);
-    let cloned = items.clone();
-    assert_eq!(items.strong_count(), 2);
-    assert!(ThinVec::ptr_eq(&items, &cloned));
-    let page = PageData::new(items, Some(PageOffset::from_static("next-cursor")));
-    assert!(page.has_next_page());
-    let (vec, cursor) = page.into_parts();
-    assert_eq!(vec.as_slice(), &[1, 2, 3]);
-    assert_eq!(cursor.unwrap().as_str(), "next-cursor");
+    #[cfg(target_has_atomic = "ptr")]
+    {
+      let items = ThinVec::from([1_u32, 2, 3]);
+      let cloned = items.clone();
+      assert_eq!(items.strong_count(), 2);
+      assert!(ThinVec::ptr_eq(&items, &cloned));
+      let page = PageData::new(items, Some(PageOffset::from_static("next-cursor")));
+      assert!(page.has_next_page());
+      let (vec, cursor) = page.into_parts();
+      assert_eq!(vec.as_slice(), &[1, 2, 3]);
+      assert_eq!(cursor.unwrap().as_str(), "next-cursor");
+    }
+    #[cfg(not(target_has_atomic = "ptr"))]
+    {
+      let page = PageData::new(
+        ThinVec::<u32>::empty(),
+        Some(PageOffset::from_static("next-cursor")),
+      );
+      assert!(page.has_next_page());
+      let (vec, cursor) = page.into_parts();
+      assert!(vec.is_empty());
+      assert_eq!(cursor.unwrap().as_str(), "next-cursor");
+    }
   }
 
   #[test]
@@ -985,18 +999,24 @@ mod serde_wire_tests {
       serde_json::from_str(r#"{"orderId":"729107150223180559"}"#).unwrap();
     assert_eq!(created.order_id(), OrderId::new(729_107_150_223_180_559));
 
-    let cancel_id = CancelOrderByIdRequest::new(
-      AccountId::new(729_074_578_726_322_703),
-      ThinVec::from([OrderId::new(1), OrderId::new(2)]),
-    );
+    #[cfg(target_has_atomic = "ptr")]
+    let cancel_ids = ThinVec::from([OrderId::new(1), OrderId::new(2)]);
+    #[cfg(not(target_has_atomic = "ptr"))]
+    let cancel_ids = ThinVec::empty();
+    let cancel_id =
+      CancelOrderByIdRequest::new(AccountId::new(729_074_578_726_322_703), cancel_ids);
     assert_eq!(
       serde_json::from_str::<CancelOrderByIdRequest>(&serde_json::to_string(&cancel_id).unwrap())
         .unwrap(),
       cancel_id
     );
+    #[cfg(target_has_atomic = "ptr")]
+    let cancel_client_ids = ThinVec::from([ClientOrderId::from_static("cl-1")]);
+    #[cfg(not(target_has_atomic = "ptr"))]
+    let cancel_client_ids = ThinVec::empty();
     let cancel_cl = CancelOrderByClientOrderIdRequest::new(
       AccountId::new(729_074_578_726_322_703),
-      ThinVec::from([ClientOrderId::from_static("cl-1")]),
+      cancel_client_ids,
     );
     assert_eq!(
       serde_json::from_str::<CancelOrderByClientOrderIdRequest>(
@@ -1093,7 +1113,7 @@ mod serde_wire_tests {
       r#"{"id":"729109036745622206","coinId":"1000","amount":"1.000000","status":"SUCCESS_L2_APPROVED"}"#,
     )
     .unwrap();
-    assert_eq!(tin.status(), Some(&TransferStatus::SuccessL2Approved));
+    assert_eq!(tin.status(), &TransferStatus::SuccessL2Approved);
     let tout: TransferOut = serde_json::from_str(
       r#"{"id":"729109036640764687","accountId":"729074578726322703","coinId":"1000","amount":"1.000000","receiverAccountId":"729108352151323326","clientTransferId":"870080323493747","transferReason":"USER_TRANSFER","status":"SUCCESS_CENSOR_SUCCESS","receiverTransferInId":"729109036745622206","collateralTransactionId":"729109036863062799","createdTime":"1773833140526","updatedTime":"1773833140579"}"#,
     )
