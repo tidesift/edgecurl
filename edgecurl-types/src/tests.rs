@@ -1448,7 +1448,7 @@ mod serde_wire_tests {
     let pong_ooo: WsPong =
       serde_json::from_str(r#"{"time":"1773833240000","type":"pong"}"#).unwrap();
     assert_eq!(
-      serde_json::from_value::<WsPong>(serde_json::to_value(&pong_ooo).unwrap()).unwrap(),
+      serde_json::from_value::<WsPong>(serde_json::to_value(pong_ooo).unwrap()).unwrap(),
       pong_ooo
     );
     let client_ooo: WsClientMessage =
