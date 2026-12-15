@@ -157,6 +157,7 @@ pub struct WsSubscribeRequest {
   #[view(get(const = false))]
   channel: Utf8Bytes,
   /// `false` for `"subscribe"`, `true` for `"unsubscribe"`.
+  #[view(skip)]
   unsubscribe: bool,
 }
 
