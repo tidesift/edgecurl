@@ -1,0 +1,29 @@
+[package]
+name = "edgecurl"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/edgecurl"
+description = "Sans-I/O Rust client family for edgeX V2"
+keywords = ["edgex", "edge", "dex", "trading", "http"]
+categories = ["api-bindings", "network-programming", "no-std"]
+
+[features]
+default = ["std"]
+alloc = ["edgecurl-types/alloc", "edgecurl-proto/alloc"]
+std = ["edgecurl-types/std", "edgecurl-proto/std"]
+serde = ["edgecurl-types/serde", "edgecurl-proto/serde"]
+strict-serde = ["serde", "edgecurl-types/strict-serde", "edgecurl-proto/strict-serde"]
+
+[dependencies]
+edgecurl-proto.workspace = true
+edgecurl-types.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
