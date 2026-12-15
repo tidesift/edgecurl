@@ -12,3 +12,4 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 ### Added
 
 - Initialize the three-crate `edgecurl` workspace (`edgecurl-types`, `edgecurl-proto`, `edgecurl`) and CI workflows.
+- Implement Layer 0 `edgecurl-types` wire models and `serde`/`strict-serde` codecs for edgeX V2 REST (public metadata, market data, funding, private account, order, transfer, and unified-asset APIs) and WebSocket v1 (`/api/v1/{public,private}/ws`), built directly on `packvec` (`ThinVec`, `Utf8Bytes`) and `vitrina::View`.
