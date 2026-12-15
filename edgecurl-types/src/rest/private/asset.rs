@@ -1,5 +1,10 @@
 //! Unified Asset / Spot API models (`https://spot.edgex.exchange/api/v1/private/unified-asset/*`).
 
+#![allow(
+  clippy::mutable_key_type,
+  reason = "packvec::Utf8Bytes has immutable Eq/Ord/Hash; its internal UnsafeCell is layout-only"
+)]
+
 use core::fmt;
 use std::collections::BTreeMap;
 

@@ -1,6 +1,11 @@
 //! Private account, collateral, position, leverage, margin-mode, and ledger history models
 //! (`/api/v2/private/account/*`).
 
+#![allow(
+  clippy::mutable_key_type,
+  reason = "packvec::Utf8Bytes has immutable Eq/Ord/Hash; its internal UnsafeCell is layout-only"
+)]
+
 use std::collections::BTreeMap;
 
 use packvec::{ThinVec, Utf8Bytes};

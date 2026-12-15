@@ -1,5 +1,10 @@
 //! Uniform REST response envelopes, cursor pagination, and parse/validation errors.
 
+#![allow(
+  clippy::mutable_key_type,
+  reason = "packvec::Utf8Bytes has immutable Eq/Ord/Hash; its internal UnsafeCell is layout-only"
+)]
+
 #[cfg(any(feature = "std", feature = "alloc", feature = "serde"))]
 use core::fmt;
 #[cfg(any(feature = "std", feature = "alloc"))]

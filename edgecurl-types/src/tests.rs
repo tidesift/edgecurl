@@ -1,3 +1,8 @@
+#![allow(
+  clippy::mutable_key_type,
+  reason = "packvec::Utf8Bytes has immutable Eq/Ord/Hash; its internal UnsafeCell is layout-only"
+)]
+
 use core::mem::size_of;
 
 use crate::{
