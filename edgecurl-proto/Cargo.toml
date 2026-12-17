@@ -12,13 +12,37 @@ categories = ["api-bindings", "network-programming", "no-std"]
 
 [features]
 default = ["std"]
-alloc = ["edgecurl-types/alloc"]
-std = ["edgecurl-types/std"]
-serde = ["edgecurl-types/serde"]
-strict-serde = ["serde", "edgecurl-types/strict-serde"]
+alloc = [
+  "edgecurl-types/alloc",
+  "serde?/alloc",
+  "tidecurl-utils/alloc",
+  "vitrina/alloc",
+]
+std = [
+  "edgecurl-types/std",
+  "serde?/std",
+  "thiserror/std",
+  "tidecurl-utils/std",
+  "vitrina/std",
+]
+serde = [
+  "dep:serde",
+  "edgecurl-types/serde",
+  "tidecurl-utils/serde",
+]
+strict-serde = [
+  "serde",
+  "edgecurl-types/strict-serde",
+  "tidecurl-utils/strict-serde",
+]
 
 [dependencies]
 edgecurl-types.workspace = true
+thiserror.workspace = true
+tidecurl-utils = { workspace = true, features = ["uri", "base64"] }
+vitrina.workspace = true
+
+serde = { workspace = true, optional = true }
 
 [lints]
 workspace = true
