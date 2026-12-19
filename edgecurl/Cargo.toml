@@ -13,13 +13,21 @@ categories = ["api-bindings", "network-programming", "no-std"]
 [features]
 default = ["std"]
 alloc = ["edgecurl-types/alloc", "edgecurl-proto/alloc"]
-std = ["edgecurl-types/std", "edgecurl-proto/std"]
+std = ["edgecurl-types/std", "edgecurl-proto/std", "thiserror/std"]
 serde = ["edgecurl-types/serde", "edgecurl-proto/serde"]
 strict-serde = ["serde", "edgecurl-types/strict-serde", "edgecurl-proto/strict-serde"]
+transport = ["dep:tidecurl-transport"]
+ureq = ["transport", "tidecurl-transport?/ureq"]
+reqwest = ["transport", "tidecurl-transport?/reqwest"]
+tungstenite = ["transport", "tidecurl-transport?/tungstenite"]
+tokio-tungstenite = ["transport", "tidecurl-transport?/tokio-tungstenite"]
 
 [dependencies]
 edgecurl-proto.workspace = true
 edgecurl-types.workspace = true
+thiserror.workspace = true
+tidecurl-transport = { workspace = true, optional = true }
+vitrina.workspace = true
 
 [lints]
 workspace = true

@@ -24,7 +24,7 @@ workspace architecture covering perpetuals, stock & FX perps, unified asset/spot
 
 | Crate | Role |
 |-------|------|
-| [`edgecurl`] | Umbrella facade re-exporting `edgecurl-types` and `edgecurl-proto`, plus future HTTP/WebSocket drivers and CLI |
+| [`edgecurl`] | Umbrella facade re-exporting `edgecurl-types` and `edgecurl-proto`, plus optional Layer 2 HTTP (`ureq`, `reqwest`) and WebSocket (`tungstenite`, `tokio-tungstenite`) clients built on `tidecurl-transport` |
 | [`edgecurl-proto`] | Transport-blind Sans-I/O protocol core (endpoint resolution, typed V2 REST codecs, cursor pagination, rate-limit tracking, WS state machines, and EDGE Chain EIP-712 + HMAC-SHA256 signing) |
 | [`edgecurl-types`] | Pure `no_std` wire data models and `serde` / `strict-serde` codecs for edgeX's REST and WebSocket APIs |
 
