@@ -60,7 +60,7 @@ jobs:
         run: |
           cargo hack clippy -p edgecurl-types --feature-powerset --exclude-features default --tests --keep-going -- -D warnings
           cargo hack clippy -p edgecurl-proto --feature-powerset --exclude-features default --tests --keep-going -- -D warnings
-          cargo hack clippy -p edgecurl --feature-powerset --exclude-features default --tests --keep-going -- -D warnings
+          cargo hack clippy -p edgecurl --each-feature --exclude-features default --tests --keep-going -- -D warnings
       - name: cargo clippy --workspace --all-features --all-targets
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
@@ -94,7 +94,7 @@ jobs:
         run: |
           cargo hack build -p edgecurl-types --feature-powerset --exclude-features default --keep-going
           cargo hack build -p edgecurl-proto --feature-powerset --exclude-features default --keep-going
-          cargo hack build -p edgecurl --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo hack build -p edgecurl --each-feature --exclude-features default --keep-going
           cargo build --workspace --all-features --all-targets
 
   test:
@@ -127,5 +127,5 @@ jobs:
         run: |
           cargo hack test -p edgecurl-types --feature-powerset --exclude-features default --keep-going
           cargo hack test -p edgecurl-proto --feature-powerset --exclude-features default --keep-going
-          cargo hack test -p edgecurl --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo hack test -p edgecurl --each-feature --exclude-features default --keep-going
           cargo test --workspace --all-features
