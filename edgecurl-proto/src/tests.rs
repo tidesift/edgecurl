@@ -100,6 +100,24 @@ fn rate_limit_headers_clock_and_heartbeat() {
     tidecurl_utils::EndpointUrlError::Empty,
   );
   assert_eq!(err.field(), EndpointUrlField::SpotRest);
+
+  // Display impls & default_url for all hosts/fields + unrelated header arm in RateLimitHeaders::parse.
+  assert_eq!(std::format!("{}", Environment::Mainnet), "mainnet");
+  assert_eq!(
+    EndpointHost::PerpsRest.default_url(Environment::Mainnet),
+    MAINNET_PERPS_REST_URL
+  );
+  assert_eq!(
+    EndpointHost::PrivateWs.default_url(Environment::Mainnet),
+    MAINNET_PRIVATE_WS_URL
+  );
+  assert_eq!(std::format!("{}", EndpointHost::PerpsRest), "perps_rest");
+  assert_eq!(
+    std::format!("{}", EndpointUrlField::PerpsRest),
+    "perps_rest_url"
+  );
+  let ignored = RateLimitHeaders::parse([("content-type", "application/json")]);
+  assert_eq!(ignored, RateLimitHeaders::default());
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -389,6 +407,102 @@ mod alloc_tests {
     assert_eq!(book.best_bid(), None);
     book.clear();
     assert!(book.book().is_empty());
+  }
+
+  #[test]
+  fn alloc_endpoints_auth_signers_and_rate_limit_complete() {
+    struct EmptySigSigner;
+    impl EdgeXTransportSigner for EmptySigSigner {
+      fn api_key(&self) -> &str {
+        "k"
+      }
+      fn passphrase(&self) -> &str {
+        "p"
+      }
+      fn sign_hmac_sha256(
+        &self,
+        _request: &TransportSignRequest,
+      ) -> Result<Utf8Bytes, SigningError> {
+        Ok(Utf8Bytes::new())
+      }
+    }
+
+    struct BadHexL2Signer;
+    impl EdgeXL2Signer for BadHexL2Signer {
+      fn signer_address(&self) -> EvmAddress {
+        EvmAddress::from_static(EvmAddress::ZERO_STR)
+      }
+      fn sign_eip712(
+        &self,
+        _domain: &EdgeXEip712Domain,
+        _payload: &Eip712SignPayload,
+      ) -> Result<HexData, SigningError> {
+        Ok(HexData::from_static("0xzz"))
+      }
+    }
+
+    // EndpointOptions::default, Endpoints::default, endpoint_for WebSocket hosts.
+    let def_opts = EndpointOptions::default();
+    assert_eq!(def_opts.environment(), Environment::Mainnet);
+    let def_ep = Endpoints::default();
+    assert_eq!(
+      def_ep.endpoint_for(EndpointHost::PublicWs).as_str(),
+      def_ep.public_ws_url()
+    );
+    assert_eq!(
+      def_ep.endpoint_for(EndpointHost::PrivateWs).as_str(),
+      Environment::Mainnet.private_ws_url()
+    );
+
+    // TransportSignRequest accessors & split_and_sort_query_params empty query edge case.
+    let (empty_q_uri, empty_q_params) = split_and_sort_query_params("/api/v2/test?");
+    assert_eq!(empty_q_uri, "/api/v2/test");
+    assert!(empty_q_params.is_empty());
+
+    let req = build_transport_sign_request_get(
+      TimestampMs::new(1_000),
+      HttpMethod::Get,
+      "/api/v2/test?b=2&a=1",
+    );
+    assert_eq!(req.method(), HttpMethod::Get);
+    assert_eq!(req.request_uri(), "/api/v2/test");
+    assert_eq!(req.sorted_params(), "a=1&b=2");
+
+    assert!(
+      sign_transport_request(&EmptySigSigner, &req)
+        .unwrap_err()
+        .is_signer_failed()
+    );
+
+    let mm = Eip712SignPayload::SetMarginPreference(SetMarginPreferenceSignParams::new(
+      AccountId::new(1),
+      30_000_001,
+      MarginMode::Cross,
+      Nonce::new(1),
+      EvmAddress::from_static(EvmAddress::ZERO_STR),
+    ));
+    assert!(
+      sign_l2_payload(&BadHexL2Signer, &EdgeXEip712Domain::mainnet(), &mm)
+        .unwrap_err()
+        .is_invalid_hex_data()
+    );
+
+    // RateLimitBudget::default, can_acquire, and ms/sec epoch x-ratelimit-reset branches.
+    let mut budget = RateLimitBudget::default();
+    assert!(budget.can_acquire(0, 10));
+    let ms_reset = RateLimitHeaders::parse([
+      ("x-ratelimit-remaining", "500"),
+      ("x-ratelimit-reset", "1797304300000"),
+    ]);
+    budget.sync_from_headers(1_000, &ms_reset);
+    assert_eq!(budget.remaining(1_000), 500);
+
+    let sec_reset = RateLimitHeaders::parse([
+      ("x-ratelimit-remaining", "400"),
+      ("x-ratelimit-reset", "1797304300"),
+    ]);
+    budget.sync_from_headers(1_000, &sec_reset);
+    assert_eq!(budget.remaining(1_000), 400);
   }
 }
 
@@ -1155,5 +1269,1148 @@ mod serde_tests {
     assert!(!priv_ws.is_connected());
     assert_eq!(priv_ws.last_version(), None);
     assert_eq!(priv_ws.poll_event(), Some(WsPrivateEvent::Disconnected));
+  }
+
+  #[test]
+  fn auth_canonical_json_eip712_and_operation_decoders_complete() {
+    use std::boxed::Box;
+
+    use edgecurl_types::rest::{
+      meta::{GlobalConfig, ServerTime},
+      private::asset::Eip712TypedDataResponse,
+    };
+
+    use crate::{
+      Eip712SignPayload,
+      http::operation::{decode_edgex_envelope, decode_edgex_response, decode_edgex_void},
+    };
+
+    let codec = SerdeJson;
+
+    // Empty body, nested object, arrays with null/bool/i64/u64/escaped string, and unsupported float.
+    assert!(
+      canonicalize_post_body_params(b"", &codec)
+        .unwrap()
+        .is_empty()
+    );
+    let flat = canonicalize_post_body_params(
+      br#"{"arr":[1,null,true,"x"],"b":true,"esc":"a\nb","f":false,"neg":-7,"obj":{"z":1,"a":2,"skip":null},"pos":42}"#,
+      &codec,
+    )
+    .unwrap();
+    assert_eq!(
+      flat,
+      "arr=1&&true&x&b=true&esc=a\nb&f=false&neg=-7&obj=a=2&z=1&pos=42"
+    );
+    assert!(canonicalize_post_body_params(br#"{"flt":1.5}"#, &codec).is_err());
+
+    // EdgeXEip712Domain::from_global_config error branches.
+    let no_chain: GlobalConfig = codec
+      .decode_slice(
+        br#"{"appName":"edgeX","appEnv":"mainnet","appOnlySignOn":"https://pro.edgex.exchange"}"#,
+      )
+      .unwrap();
+    assert!(
+      EdgeXEip712Domain::from_global_config(&no_chain)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let no_contract: GlobalConfig = codec
+      .decode_slice(br#"{"appName":"edgeX","appEnv":"mainnet","appOnlySignOn":"https://pro.edgex.exchange","chainId":"0xd0f"}"#)
+      .unwrap();
+    assert!(
+      EdgeXEip712Domain::from_global_config(&no_contract)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let bad_contract: GlobalConfig = codec
+      .decode_slice(br#"{"appName":"edgeX","appEnv":"mainnet","appOnlySignOn":"https://pro.edgex.exchange","chainId":"0xd0f","contractAddress":"0x1234"}"#)
+      .unwrap();
+    assert!(
+      EdgeXEip712Domain::from_global_config(&bad_contract)
+        .unwrap_err()
+        .is_invalid_evm_address()
+    );
+
+    // Eip712SignPayload::Dynamic::primary_type.
+    let dyn_td: Eip712TypedDataResponse = codec
+      .decode_slice(br#"{"types":{},"primaryType":"AssetFlowAttempt","domain":{}}"#)
+      .unwrap();
+    let dyn_payload = Eip712SignPayload::Dynamic(Box::new(dyn_td));
+    assert_eq!(dyn_payload.primary_type(), "AssetFlowAttempt");
+
+    // decode_edgex_response MissingData, decode_edgex_envelope, decode_edgex_void error branches.
+    assert!(
+      decode_edgex_response::<_, ServerTime>(200, br#"{"code":"SUCCESS","data":null}"#, &codec)
+        .unwrap_err()
+        .is_envelope()
+    );
+    let ok_env = decode_edgex_envelope::<_, ServerTime>(
+      200,
+      br#"{"code":"SUCCESS","data":{"timeMillis":"123"}}"#,
+      &codec,
+    )
+    .unwrap();
+    assert!(ok_env.is_success());
+    assert!(
+      decode_edgex_envelope::<_, ServerTime>(502, b"bad gateway", &codec)
+        .unwrap_err()
+        .is_http_status()
+    );
+    assert!(
+      decode_edgex_envelope::<_, ServerTime>(
+        200,
+        br#"{"code":"INVALID_PARAMETER","msg":"bad"}"#,
+        &codec,
+      )
+      .unwrap_err()
+      .is_api()
+    );
+    assert!(
+      decode_edgex_void(502, b"bad gateway", &codec)
+        .unwrap_err()
+        .is_http_status()
+    );
+    assert!(
+      decode_edgex_void(200, br#"{"code":"SIGNATURE_ERROR","msg":"bad"}"#, &codec)
+        .unwrap_err()
+        .is_api()
+    );
+  }
+
+  #[test]
+  fn all_http_operations_validation_builders_and_decode_coverage() {
+    let codec = SerdeJson;
+    let aid = AccountId::new(729_074_578_726_322_703);
+    let aid2 = AccountId::new(729_074_578_726_322_704);
+    let cid = ContractId::new(30_000_001);
+    let cid2 = ContractId::new(30_000_002);
+    let usdc = CoinId::new(1_000);
+    let usdt = CoinId::new(1_001);
+    let ok_list = br#"{"code":"SUCCESS","data":[]}"#;
+    let ok_page = br#"{"code":"SUCCESS","data":{"dataList":[],"nextPageOffsetData":""}}"#;
+    let ok_void = br#"{"code":"SUCCESS","data":null}"#;
+
+    // --- public.rs ---
+    assert_eq!(
+      GetMetaData::new().encode(&codec).unwrap().path_and_query(),
+      "/api/v2/public/meta/getMetaData"
+    );
+    assert!(
+      GetTicker::new(cid)
+        .decode(200, ok_list, &codec)
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+      GetDepth::new(cid, DepthLevel::L15)
+        .decode(200, ok_list, &codec)
+        .unwrap()
+        .is_empty()
+    );
+
+    let kline_full = GetKline::new(cid, KlinePriceType::LastPrice, KlineInterval::Minute1, 10)
+      .with_offset_data(PageOffset::from_static("c1"))
+      .with_filter_begin_kline_time_inclusive(TimestampMs::new(1_000))
+      .with_filter_end_kline_time_exclusive(TimestampMs::new(2_000));
+    let kline_pq = kline_full.encode(&codec).unwrap();
+    assert!(
+      kline_pq
+        .path_and_query()
+        .contains("filterBeginKlineTimeInclusive=1000")
+    );
+    assert!(
+      kline_pq
+        .path_and_query()
+        .contains("filterEndKlineTimeExclusive=2000")
+    );
+    assert!(
+      kline_full
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+    assert!(
+      GetKline::new(cid, KlinePriceType::LastPrice, KlineInterval::Minute1, 10)
+        .with_filter_begin_kline_time_inclusive(TimestampMs::new(3_000))
+        .with_filter_end_kline_time_exclusive(TimestampMs::new(2_000))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+
+    assert!(
+      GetMultiContractKline::new(
+        ThinVec::empty(),
+        KlinePriceType::LastPrice,
+        KlineInterval::Hour1,
+        10
+      )
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_parameter()
+    );
+    assert!(
+      GetMultiContractKline::new(
+        ThinVec::from([cid]),
+        KlinePriceType::LastPrice,
+        KlineInterval::Hour1,
+        0
+      )
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_parameter()
+    );
+    assert!(
+      GetMultiContractKline::new(
+        ThinVec::from([cid]),
+        KlinePriceType::LastPrice,
+        KlineInterval::Hour1,
+        10
+      )
+      .decode(200, ok_list, &codec)
+      .unwrap()
+      .is_empty()
+    );
+
+    assert_eq!(
+      GetMarketStatus::new()
+        .with_contract_id(cid)
+        .encode(&codec)
+        .unwrap()
+        .path_and_query(),
+      "/api/v2/public/quote/getMarketStatus?contractId=30000001"
+    );
+    assert!(
+      GetLatestFundingRate::new(cid)
+        .decode(200, ok_list, &codec)
+        .unwrap()
+        .is_empty()
+    );
+
+    assert!(
+      GetFundingRatePage::new(cid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let fr_page = GetFundingRatePage::new(cid, 10)
+      .with_offset_data(PageOffset::from_static("f1"))
+      .with_filter_settlement_funding_rate(false)
+      .with_filter_begin_time_inclusive(TimestampMs::new(100))
+      .with_filter_end_time_exclusive(TimestampMs::new(200));
+    let fr_pq = fr_page.encode(&codec).unwrap();
+    assert!(fr_pq.path_and_query().contains("offsetData=f1"));
+    assert!(
+      fr_pq
+        .path_and_query()
+        .contains("filterBeginTimeInclusive=100")
+    );
+    assert!(
+      fr_pq
+        .path_and_query()
+        .contains("filterEndTimeExclusive=200")
+    );
+    assert!(
+      fr_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    // --- account.rs ---
+    let _ = GetAccountAsset::new(aid)
+      .decode(200, br#"{"code":"SUCCESS","data":{}}"#, &codec)
+      .unwrap();
+
+    assert!(
+      GetAccountAssetSnapshotPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let snap_op = GetAccountAssetSnapshotPage::new(aid, 10)
+      .with_coin_id(usdc)
+      .with_time_tag(1)
+      .with_offset_data(PageOffset::from_static("s1"));
+    let snap_pq = snap_op.encode(&codec).unwrap();
+    assert!(snap_pq.path_and_query().contains("timeTag=1"));
+    assert!(snap_pq.path_and_query().contains("offsetData=s1"));
+    assert!(
+      snap_op
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert_eq!(
+      GetAccountById::new(aid)
+        .decode(200, br#"{"code":"SUCCESS","data":{"id":"1"}}"#, &codec)
+        .unwrap()
+        .id(),
+      AccountId::new(1)
+    );
+    let _ = GetAccountDeleverageLight::new(aid)
+      .decode(200, br#"{"code":"SUCCESS","data":{}}"#, &codec)
+      .unwrap();
+
+    assert!(
+      GetAccountPage::new(0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let acc_page = GetAccountPage::new(10).with_offset_data(PageOffset::from_static("a1"));
+    assert!(
+      acc_page
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=a1")
+    );
+    assert!(
+      acc_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    let col_multi = GetCollateralByCoinId::new(aid, ThinVec::from([usdc, usdt]));
+    assert!(
+      col_multi
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("coinIdList=1000%2C1001")
+    );
+    assert!(
+      !GetCollateralByCoinId::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("coinIdList")
+    );
+    assert!(col_multi.decode(200, ok_list, &codec).unwrap().is_empty());
+
+    assert!(
+      GetCollateralTransactionById::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      GetCollateralTransactionById::new(
+        aid,
+        ThinVec::from([TransactionId::new(1), TransactionId::new(2)])
+      )
+      .decode(200, ok_list, &codec)
+      .unwrap()
+      .is_empty()
+    );
+
+    assert!(
+      GetCollateralTransactionPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let ctx_page = GetCollateralTransactionPage::new(aid, 10)
+      .with_offset_data(PageOffset::from_static("ct1"))
+      .with_filter_start_created_time_inclusive(TimestampMs::new(10))
+      .with_filter_end_created_time_exclusive(TimestampMs::new(20));
+    let ctx_pq = ctx_page.encode(&codec).unwrap();
+    assert!(ctx_pq.path_and_query().contains("offsetData=ct1"));
+    assert!(
+      ctx_pq
+        .path_and_query()
+        .contains("filterStartCreatedTimeInclusive=10")
+    );
+    assert!(
+      ctx_pq
+        .path_and_query()
+        .contains("filterEndCreatedTimeExclusive=20")
+    );
+    assert!(
+      ctx_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    let pos_multi = GetPositionByContractId::new(aid, ThinVec::from([cid, cid2]));
+    assert!(
+      pos_multi
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("contractIdList=30000001%2C30000002")
+    );
+    assert!(
+      !GetPositionByContractId::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("contractIdList")
+    );
+    assert!(pos_multi.decode(200, ok_list, &codec).unwrap().is_empty());
+
+    for bad_po in [
+      GetPositionOrders::new(aid, cid, 0, 10),
+      GetPositionOrders::new(aid, cid, 1, 0),
+      GetPositionOrders::new(aid, cid, 1, 101),
+    ] {
+      assert!(bad_po.encode(&codec).unwrap_err().is_invalid_parameter());
+    }
+    assert_eq!(
+      GetPositionOrders::new(aid, cid, 1, 20)
+        .decode(
+          200,
+          br#"{"code":"SUCCESS","data":{"page":1,"pageSize":20,"total":0,"orderList":[]}}"#,
+          &codec,
+        )
+        .unwrap()
+        .total(),
+      0
+    );
+
+    assert!(
+      GetPositionTermPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let pt_page = GetPositionTermPage::new(aid, 10).with_offset_data(PageOffset::from_static("p1"));
+    assert!(
+      pt_page
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=p1")
+    );
+    assert!(
+      pt_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert!(
+      GetPositionTransactionById::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      GetPositionTransactionById::new(
+        aid,
+        ThinVec::from([TransactionId::new(1), TransactionId::new(2)])
+      )
+      .decode(200, ok_list, &codec)
+      .unwrap()
+      .is_empty()
+    );
+
+    assert!(
+      GetPositionTransactionPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let ptx_page =
+      GetPositionTransactionPage::new(aid, 10).with_offset_data(PageOffset::from_static("ptx1"));
+    assert!(
+      ptx_page
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=ptx1")
+    );
+    assert!(
+      ptx_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert!(
+      PostUpdateLeverageSetting::new(UpdateLeverageRequest::new(aid, cid, Decimal::ZERO))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      PostSetMarginMode::new(SetMarginModeRequest::new(
+        aid,
+        cid,
+        MarginMode::Isolated,
+        Nonce::new(1),
+        TimestampMs::new(1),
+        EvmAddress::from_static("0xbad"),
+        HexData::from_static("0xab"),
+      ))
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_evm_address()
+    );
+    assert!(
+      PostSetMarginMode::new(SetMarginModeRequest::new(
+        aid,
+        cid,
+        MarginMode::Isolated,
+        Nonce::new(1),
+        TimestampMs::new(1),
+        EvmAddress::from_static(EvmAddress::ZERO_STR),
+        HexData::from_static("0xzz"),
+      ))
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_hex_data()
+    );
+    PostSetMarginMode::new(SetMarginModeRequest::new(
+      aid,
+      cid,
+      MarginMode::Isolated,
+      Nonce::new(1),
+      TimestampMs::new(1),
+      EvmAddress::from_static(EvmAddress::ZERO_STR),
+      HexData::from_static("0xab"),
+    ))
+    .decode(200, ok_void, &codec)
+    .unwrap();
+
+    // --- order.rs ---
+    let make_order = |size: Decimal, cl_id: &'static str, sig: &'static str| {
+      PostCreateOrder::new(CreateOrderRequest::new(
+        aid,
+        cid,
+        OrderSide::Buy,
+        size,
+        Decimal::from(100_u32),
+        ClientOrderId::from_static(cl_id),
+        OrderType::Limit,
+        TimeInForce::PostOnly,
+        Nonce::new(1),
+        Decimal::from(100_u32),
+        Decimal::ONE,
+        Decimal::ONE,
+        TimestampMs::new(100),
+        HexData::from_static(sig),
+      ))
+    };
+    assert!(
+      make_order(Decimal::ZERO, "cl", "0xab")
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      make_order(Decimal::ONE, "", "0xab")
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      make_order(Decimal::ONE, "cl", "0xzz")
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_hex_data()
+    );
+
+    let ok_cancel = br#"{"code":"SUCCESS","data":{"cancelResultMap":{}}}"#;
+    assert!(
+      PostCancelOrderById::new(CancelOrderByIdRequest::new(aid, ThinVec::empty()))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let _ = PostCancelOrderById::new(CancelOrderByIdRequest::new(
+      aid,
+      ThinVec::from([OrderId::new(1)]),
+    ))
+    .decode(200, ok_cancel, &codec)
+    .unwrap();
+
+    assert!(
+      PostCancelOrderByClientOrderId::new(CancelOrderByClientOrderIdRequest::new(
+        aid,
+        ThinVec::empty()
+      ))
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_parameter()
+    );
+    let _ = PostCancelOrderByClientOrderId::new(CancelOrderByClientOrderIdRequest::new(
+      aid,
+      ThinVec::from([ClientOrderId::from_static("c1")]),
+    ))
+    .decode(200, ok_cancel, &codec)
+    .unwrap();
+    let _ = PostCancelAllOrder::new(CancelAllOrderRequest::new(aid))
+      .decode(200, ok_cancel, &codec)
+      .unwrap();
+    let _ = PostGetMaxCreateOrderSize::new(MaxCreateOrderSizeRequest::new(aid, cid))
+      .decode(
+        200,
+        br#"{"code":"SUCCESS","data":{"maxBuySize":"1","maxSellSize":"1","ask1Price":"10","bid1Price":"9"}}"#,
+        &codec,
+      )
+      .unwrap();
+
+    assert!(
+      GetActiveOrderPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let ao_page = GetActiveOrderPage::new(aid, 10).with_offset_data(PageOffset::from_static("o1"));
+    assert!(
+      ao_page
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=o1")
+    );
+    assert!(
+      ao_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert!(
+      GetHistoryOrderPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let ho_page = GetHistoryOrderPage::new(aid, 10)
+      .with_offset_data(PageOffset::from_static("ho1"))
+      .with_filter_start_created_time_inclusive(TimestampMs::new(10))
+      .with_filter_end_created_time_exclusive(TimestampMs::new(20));
+    let ho_pq = ho_page.encode(&codec).unwrap();
+    assert!(ho_pq.path_and_query().contains("offsetData=ho1"));
+    assert!(
+      ho_pq
+        .path_and_query()
+        .contains("filterStartCreatedTimeInclusive=10")
+    );
+    assert!(
+      ho_pq
+        .path_and_query()
+        .contains("filterEndCreatedTimeExclusive=20")
+    );
+    assert!(
+      ho_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert!(
+      GetHistoryOrderFillTransactionPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let fill_page = GetHistoryOrderFillTransactionPage::new(aid, 10)
+      .with_offset_data(PageOffset::from_static("fl1"));
+    assert!(
+      fill_page
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=fl1")
+    );
+    assert!(
+      fill_page
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert!(
+      GetOrderById::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let obi = GetOrderById::new(aid, ThinVec::from([OrderId::new(1), OrderId::new(2)]));
+    assert!(
+      obi
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("orderIdList=1%2C2")
+    );
+    assert!(obi.decode(200, ok_list, &codec).unwrap().is_empty());
+
+    assert!(
+      GetOrderByClientOrderId::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let obci = GetOrderByClientOrderId::new(
+      aid,
+      ThinVec::from([
+        ClientOrderId::from_static("c1"),
+        ClientOrderId::from_static("c2"),
+      ]),
+    );
+    assert!(
+      obci
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("clientOrderIdList=c1%2Cc2")
+    );
+    assert!(obci.decode(200, ok_list, &codec).unwrap().is_empty());
+
+    // --- transfer.rs ---
+    let make_xfer = |amount: Decimal, recv: AccountId, sig: &'static str| {
+      PostCreateTransferOut::new(TransferRequest::new(
+        aid,
+        usdc,
+        amount,
+        recv,
+        ClientTransferId::from_static("tx-1"),
+        TransferReason::UserTransfer,
+        Nonce::new(1),
+        TimestampMs::new(100),
+        HexData::from_static(sig),
+      ))
+    };
+    assert!(
+      make_xfer(Decimal::ZERO, aid2, "0xab")
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      make_xfer(Decimal::ONE, aid, "0xab")
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      make_xfer(Decimal::ONE, aid2, "0xzz")
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_hex_data()
+    );
+    assert_eq!(
+      make_xfer(Decimal::ONE, aid2, "0xab")
+        .decode(
+          200,
+          br#"{"code":"SUCCESS","data":{"transferOutId":"5"}}"#,
+          &codec
+        )
+        .unwrap()
+        .transfer_out_id(),
+      TransferId::new(5)
+    );
+
+    let ok_avail = br#"{"code":"SUCCESS","data":{"availableAmount":"50"}}"#;
+    assert_eq!(
+      GetTransferOutAvailableAmount::new(aid, usdc)
+        .decode(200, ok_avail, &codec)
+        .unwrap()
+        .available_amount(),
+      Decimal::from(50_u32)
+    );
+
+    assert!(
+      GetBatchTransferOutAvailableAmount::new(ThinVec::empty(), usdc)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let batch_op = GetBatchTransferOutAvailableAmount::new(ThinVec::from([aid, aid2]), usdc);
+    assert!(
+      batch_op
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("%2C")
+    );
+    assert_eq!(
+      batch_op
+        .decode(
+          200,
+          br#"{"code":"SUCCESS","data":{"accountID2trnasferOutAvaliableAmountMap":{},"totalCount":0,"successCount":0,"failedCount":0}}"#,
+          &codec,
+        )
+        .unwrap()
+        .total_count(),
+      0
+    );
+
+    assert!(
+      GetTransferInById::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      GetTransferInById::new(aid, ThinVec::from([TransferId::new(1), TransferId::new(2)]))
+        .decode(200, ok_list, &codec)
+        .unwrap()
+        .is_empty()
+    );
+
+    assert!(
+      GetTransferInPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let tip = GetTransferInPage::new(aid, 10).with_offset_data(PageOffset::from_static("ti1"));
+    assert!(
+      tip
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=ti1")
+    );
+    assert!(
+      tip
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert!(
+      GetTransferOutById::new(aid, ThinVec::empty())
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      GetTransferOutById::new(aid, ThinVec::from([TransferId::new(1), TransferId::new(2)]))
+        .decode(200, ok_list, &codec)
+        .unwrap()
+        .is_empty()
+    );
+
+    assert!(
+      GetTransferOutPage::new(aid, 0)
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    let top = GetTransferOutPage::new(aid, 10).with_offset_data(PageOffset::from_static("to1"));
+    assert!(
+      top
+        .encode(&codec)
+        .unwrap()
+        .path_and_query()
+        .contains("offsetData=to1")
+    );
+    assert!(
+      top
+        .decode(200, ok_page, &codec)
+        .unwrap()
+        .data_list()
+        .is_empty()
+    );
+
+    assert_eq!(
+      GetAvailableWithdrawAmount::new(aid, usdc)
+        .decode(200, ok_avail, &codec)
+        .unwrap()
+        .available_amount(),
+      Decimal::from(50_u32)
+    );
+
+    let make_wd = |amount: Decimal, addr: &'static str, sig: &'static str| {
+      WithdrawRequest::new(
+        aid,
+        usdc,
+        amount,
+        EvmAddress::from_static(addr),
+        ClientTransferId::from_static("wd-1"),
+        Nonce::new(1),
+        TimestampMs::new(100),
+        HexData::from_static(sig),
+      )
+    };
+    assert!(
+      PostCreateNormalWithdraw::new(make_wd(Decimal::ZERO, EvmAddress::ZERO_STR, "0xab"))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      PostCreateFastWithdraw::new(make_wd(Decimal::ONE, "0xbad", "0xab"))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_evm_address()
+    );
+    assert!(
+      PostCreateCrossWithdraw::new(make_wd(Decimal::ONE, EvmAddress::ZERO_STR, "0xzz"))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_hex_data()
+    );
+    let ok_wd = br#"{"code":"SUCCESS","data":{"id":"1","coinId":"1000","amount":"10"}}"#;
+    let valid_wd = make_wd(Decimal::ONE, EvmAddress::ZERO_STR, "0xab");
+    assert_eq!(
+      PostCreateNormalWithdraw::new(valid_wd.clone())
+        .decode(200, ok_wd, &codec)
+        .unwrap()
+        .id(),
+      TransferId::new(1)
+    );
+    assert_eq!(
+      PostCreateFastWithdraw::new(valid_wd.clone())
+        .decode(200, ok_wd, &codec)
+        .unwrap()
+        .id(),
+      TransferId::new(1)
+    );
+    assert_eq!(
+      PostCreateCrossWithdraw::new(valid_wd)
+        .decode(200, ok_wd, &codec)
+        .unwrap()
+        .id(),
+      TransferId::new(1)
+    );
+
+    // --- asset.rs ---
+    let make_attempt = |amount: Decimal| {
+      UnifiedAssetAttempt::new(
+        EvmAddress::from_static(EvmAddress::ZERO_STR),
+        "perpv2",
+        "1",
+        EvmAddress::from_static(EvmAddress::NATIVE_TOKEN_STR),
+        amount,
+        Decimal::ZERO,
+        "chain-42161",
+        EvmAddress::ZERO_STR,
+      )
+    };
+    assert!(
+      PostGetFeeByAssetFlow::new(AssetFlowAttemptRequest::new(make_attempt(Decimal::ZERO)))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      PostGetEip712Data::new(AssetFlowAttemptRequest::new(make_attempt(Decimal::ZERO)))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      PostGetDepositData::new(GetDepositDataRequest::new(make_attempt(Decimal::ZERO)))
+        .encode(&codec)
+        .unwrap_err()
+        .is_invalid_parameter()
+    );
+    assert!(
+      PostSubmitAssetFlow::new(SubmitAssetFlowRequest::new(
+        make_attempt(Decimal::ZERO),
+        HexData::from_static("0xab"),
+      ))
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_parameter()
+    );
+    assert!(
+      PostSubmitAssetFlow::new(SubmitAssetFlowRequest::new(
+        make_attempt(Decimal::ONE),
+        HexData::from_static("0xzz"),
+      ))
+      .encode(&codec)
+      .unwrap_err()
+      .is_invalid_hex_data()
+    );
+
+    let ok_attempt = make_attempt(Decimal::ONE);
+    assert_eq!(
+      PostGetFeeByAssetFlow::new(AssetFlowAttemptRequest::new(ok_attempt.clone()))
+        .decode(200, br#"{"code":"SUCCESS","data":{"fee":"1.5"}}"#, &codec)
+        .unwrap()
+        .fee(),
+      Decimal::from_str_exact("1.5").unwrap()
+    );
+    assert_eq!(
+      PostGetEip712Data::new(AssetFlowAttemptRequest::new(ok_attempt.clone()))
+        .decode(
+          200,
+          br#"{"code":"SUCCESS","data":{"types":{},"primaryType":"AssetFlowAttempt","domain":{}}}"#,
+          &codec,
+        )
+        .unwrap()
+        .primary_type(),
+      "AssetFlowAttempt"
+    );
+    assert_eq!(
+      PostGetDepositData::new(GetDepositDataRequest::new(ok_attempt.clone()))
+        .decode(
+          200,
+          br#"{"code":"SUCCESS","data":{"chainId":42161,"to":"0x0000000000000000000000000000000000000000","data":"0xab","value":"0"}}"#,
+          &codec,
+        )
+        .unwrap()
+        .chain_id()
+        .get(),
+      42161
+    );
+    assert_eq!(
+      PostSubmitAssetFlow::new(SubmitAssetFlowRequest::new(
+        ok_attempt,
+        HexData::from_static("0xab"),
+      ))
+      .decode(
+        200,
+        br#"{"code":"SUCCESS","data":{"flowId":"f-1"}}"#,
+        &codec
+      )
+      .unwrap()
+      .flow_id(),
+      "f-1"
+    );
+  }
+
+  #[test]
+  fn ws_book_and_sessions_remaining_branches_coverage() {
+    struct BadUtf8Codec;
+
+    impl JsonCodec for BadUtf8Codec {
+      fn encode_vec<T: serde::Serialize + ?Sized>(
+        &self,
+        _value: &T,
+      ) -> Result<std::vec::Vec<u8>, tidecurl_utils::JsonError> {
+        Ok(std::vec![0xff, 0xfe])
+      }
+
+      fn decode_slice<T: serde::de::DeserializeOwned>(
+        &self,
+        bytes: &[u8],
+      ) -> Result<T, tidecurl_utils::JsonError> {
+        SerdeJson.decode_slice(bytes)
+      }
+    }
+
+    let codec = SerdeJson;
+    let cid = ContractId::new(30_000_001);
+
+    // L2BookState: stale snapshot, unversioned snapshot + unversioned delta, DepthType::Unknown.
+    let mut book = L2BookState::new(cid);
+    let snap_100: OrderBook = codec
+      .decode_slice(br#"{"asks":[],"bids":[],"contractId":"30000001","depthType":"SNAPSHOT","endVersion":"100","level":15,"startVersion":"99"}"#)
+      .unwrap();
+    assert_eq!(
+      book.apply_order_book(&snap_100),
+      BookApplyOutcome::AppliedSnapshot
+    );
+    let snap_50: OrderBook = codec
+      .decode_slice(br#"{"asks":[],"bids":[],"contractId":"30000001","depthType":"SNAPSHOT","endVersion":"50","level":15,"startVersion":"49"}"#)
+      .unwrap();
+    assert_eq!(
+      book.apply_order_book(&snap_50),
+      BookApplyOutcome::IgnoredStale
+    );
+
+    let mut unversioned = L2BookState::new(cid);
+    let snap_nov: OrderBook = codec
+      .decode_slice(br#"{"asks":[{"price":"100","size":"1"}],"bids":[],"contractId":"30000001","depthType":"SNAPSHOT","level":15}"#)
+      .unwrap();
+    assert_eq!(
+      unversioned.apply_order_book(&snap_nov),
+      BookApplyOutcome::AppliedSnapshot
+    );
+    let delta_nov: OrderBook = codec
+      .decode_slice(br#"{"asks":[{"price":"101","size":"2"}],"bids":[],"contractId":"30000001","depthType":"CHANGED","level":15}"#)
+      .unwrap();
+    assert_eq!(
+      unversioned.apply_order_book(&delta_nov),
+      BookApplyOutcome::AppliedDelta
+    );
+    let unk: OrderBook = codec
+      .decode_slice(br#"{"asks":[],"bids":[],"contractId":"30000001","depthType":"UNKNOWN_DEPTH_TYPE","level":15}"#)
+      .unwrap();
+    assert_eq!(
+      unversioned.apply_order_book(&unk),
+      BookApplyOutcome::NeedsResync
+    );
+
+    // WsPublicSession: default config, desired_channels, disconnected on_tick/on_disconnected/unsubscribe,
+    // missing unsubscribe, whitespace frame, on_ping/on_pong, BadUtf8Codec InvalidUtf8 error.
+    let cfg = WsSessionConfig::default();
+    let mut pub_ws = WsPublicSession::new(cfg);
+    assert_eq!(pub_ws.config(), cfg);
+    pub_ws.on_tick(1_000);
+    pub_ws.on_disconnected();
+    assert!(pub_ws.subscribe_raw("metadata", &codec).unwrap());
+    assert_eq!(pub_ws.desired_channels().len(), 1);
+    assert!(!pub_ws.unsubscribe_raw("not-subscribed", &codec).unwrap());
+    assert!(pub_ws.unsubscribe_raw("metadata", &codec).unwrap());
+    assert!(pub_ws.poll_outbound().is_none());
+
+    pub_ws.on_connected(1_000, &codec).unwrap();
+    pub_ws.on_text_frame(1_100, "  \t\r\n ", &codec).unwrap();
+    pub_ws.on_ping(1_200, b"hi");
+    assert_eq!(
+      pub_ws.poll_outbound(),
+      Some(WsOutbound::SendPong(std::vec![b'h', b'i']))
+    );
+    pub_ws.on_pong(1_300);
+    assert!(
+      pub_ws
+        .subscribe_raw("metadata", &BadUtf8Codec)
+        .unwrap_err()
+        .is_decode()
+    );
+
+    // WsPrivateSession: disconnected on_tick/on_disconnected, whitespace frame, pong,
+    // incremental event before snapshot, on_ping/on_pong/on_tick, BadUtf8Codec InvalidUtf8 error.
+    let mut priv_ws = WsPrivateSession::new(cfg);
+    assert_eq!(priv_ws.config(), cfg);
+    priv_ws.on_tick(1_000);
+    priv_ws.on_disconnected();
+    priv_ws.on_connected(1_000);
+    priv_ws.on_text_frame(1_100, "   ", &codec).unwrap();
+    priv_ws
+      .on_text_frame(1_200, r#"{"type":"pong","time":"1200"}"#, &codec)
+      .unwrap();
+    let _ = priv_ws.poll_event(); // TransportConnected
+    assert!(priv_ws.poll_event().unwrap().is_pong());
+    priv_ws
+      .on_text_frame(
+        1_300,
+        r#"{"type":"trade-event","content":{"event":"ORDER_UPDATE","version":5,"time":1300,"accountId":0,"data":{}}}"#,
+        &codec,
+      )
+      .unwrap();
+    assert_eq!(priv_ws.last_version(), Some(5));
+    priv_ws.on_ping(1_400, b"ok");
+    assert_eq!(
+      priv_ws.poll_outbound(),
+      Some(WsOutbound::SendPong(std::vec![b'o', b'k']))
+    );
+    priv_ws.on_pong(1_500);
+    priv_ws.on_tick(21_500);
+    assert!(priv_ws.poll_outbound().unwrap().is_send_text());
+    priv_ws.on_tick(31_500);
+    assert_eq!(priv_ws.poll_outbound(), Some(WsOutbound::Reconnect));
+    assert!(
+      priv_ws
+        .on_text_frame(31_600, r#"{"type":"ping","time":"31600"}"#, &BadUtf8Codec,)
+        .unwrap_err()
+        .is_decode()
+    );
   }
 }
