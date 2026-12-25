@@ -514,6 +514,8 @@ pub enum ResponseCode {
   InvalidParameter,
   /// Gateway rejected a parameter value (`"GATEWAY_PARAM_INVALID"`).
   GatewayParamInvalid,
+  /// Gateway rejected a request missing a required header (`"GATEWAY_HEADER_REQUIRED"`).
+  GatewayHeaderRequired,
   /// Target account does not exist (`"ACCOUNT_NOT_FOUND"`).
   AccountNotFound,
   /// Account balance or margin is insufficient (`"INSUFFICIENT_BALANCE"`).
@@ -537,6 +539,7 @@ impl ResponseCode {
       Self::Success => "SUCCESS",
       Self::InvalidParameter => "INVALID_PARAMETER",
       Self::GatewayParamInvalid => "GATEWAY_PARAM_INVALID",
+      Self::GatewayHeaderRequired => "GATEWAY_HEADER_REQUIRED",
       Self::AccountNotFound => "ACCOUNT_NOT_FOUND",
       Self::InsufficientBalance => "INSUFFICIENT_BALANCE",
       Self::OrderNotFound => "ORDER_NOT_FOUND",
@@ -551,6 +554,7 @@ impl ResponseCode {
       "SUCCESS" => Some(Self::Success),
       "INVALID_PARAMETER" => Some(Self::InvalidParameter),
       "GATEWAY_PARAM_INVALID" => Some(Self::GatewayParamInvalid),
+      "GATEWAY_HEADER_REQUIRED" => Some(Self::GatewayHeaderRequired),
       "ACCOUNT_NOT_FOUND" => Some(Self::AccountNotFound),
       "INSUFFICIENT_BALANCE" => Some(Self::InsufficientBalance),
       "ORDER_NOT_FOUND" => Some(Self::OrderNotFound),
@@ -1156,3 +1160,47 @@ impl WsTradeEventKind {
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 open_str_enum_impls!(WsTradeEventKind, "a private WebSocket trade event kind");
+
+/// Market liquidity regime emitted on WebSocket `ticker` updates for select FX and stock contracts
+/// (`"HIGH"`, `"MEDIUM"`, or `"LOW"`).
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, View)]
+#[view(is(attrs(inline)), unwrap(attrs(inline)), try_unwrap(attrs(inline)))]
+#[non_exhaustive]
+pub enum LiquidityLevel {
+  /// High / normal underlying market liquidity (`"HIGH"`).
+  High,
+  /// Reduced / holiday underlying market liquidity (`"MEDIUM"`).
+  Medium,
+  /// Low / off-hours underlying market liquidity (`"LOW"`).
+  Low,
+  /// Unrecognized wire value (rejected under `strict-serde`).
+  Other(Utf8Bytes),
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl LiquidityLevel {
+  /// Returns the wire-format string representation.
+  #[inline]
+  pub fn as_str(&self) -> &str {
+    match self {
+      Self::High => "HIGH",
+      Self::Medium => "MEDIUM",
+      Self::Low => "LOW",
+      Self::Other(s) => s.as_str(),
+    }
+  }
+
+  fn from_known_str(s: &str) -> Option<Self> {
+    match s {
+      "HIGH" => Some(Self::High),
+      "MEDIUM" => Some(Self::Medium),
+      "LOW" => Some(Self::Low),
+      _ => None,
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+open_str_enum_impls!(LiquidityLevel, "a ticker liquidity level string");

@@ -8,15 +8,15 @@ use vitrina::View;
 
 use crate::{
   decimal::Decimal,
-  enums::{DepthType, KlineInterval, KlinePriceType},
+  enums::{DepthType, KlineInterval, KlinePriceType, LiquidityLevel},
   ids::{ContractId, ContractName, KlineId, OrderId, TicketId, TimestampMs},
 };
 
 /// 24-hour market ticker returned by `GET /api/v2/public/quote/getTicker` and WebSocket
 /// `ticker.{contractId}` / `ticker.all.1s`.
 ///
-/// Live WebSocket `ticker` snapshots include `bestBidPrice`, `bestAskPrice`, and `marketOpen`,
-/// which REST `getTicker` omits.
+/// Live WebSocket `ticker` snapshots include `bestBidPrice`, `bestAskPrice`, `marketOpen`, and
+/// `liquidity` (for select FX/stock contracts), which REST `getTicker` omits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, View)]
 #[view(get(const, attrs(inline)))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -104,6 +104,13 @@ pub struct Ticker {
     serde(default, skip_serializing_if = "Option::is_none")
   )]
   market_open: Option<bool>,
+  /// Market liquidity regime (`HIGH`, `MEDIUM`, or `LOW`), emitted on WebSocket `ticker` pushes
+  /// for select FX and stock contracts.
+  #[cfg_attr(
+    feature = "serde",
+    serde(default, skip_serializing_if = "Option::is_none")
+  )]
+  liquidity: Option<LiquidityLevel>,
 }
 
 /// Single price level inside [`OrderBook`].

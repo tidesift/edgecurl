@@ -1,5 +1,7 @@
 //! Public metadata, server time, coin catalog, contract specifications, and risk-tier models.
 
+use std::collections::BTreeMap;
+
 use packvec::{ThinVec, Utf8Bytes};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -274,12 +276,23 @@ pub struct Contract {
   #[view(get(const = false))]
   #[cfg_attr(
     feature = "serde",
-    serde(default, alias = "starkExOraclePriceSignedAssetId")
+    serde(
+      default,
+      alias = "oraclePriceSignedAssetId",
+      alias = "starkExOraclePriceSignedAssetId"
+    )
   )]
   oracle_price_signed_asset_ids: ThinVec<Utf8Bytes>,
   /// Authorized oracle signer addresses / public keys.
   #[view(get(const = false))]
-  #[cfg_attr(feature = "serde", serde(default, alias = "starkExOraclePriceSigner"))]
+  #[cfg_attr(
+    feature = "serde",
+    serde(
+      default,
+      alias = "oraclePriceSigner",
+      alias = "starkExOraclePriceSigner"
+    )
+  )]
   oracle_price_signers: ThinVec<Utf8Bytes>,
 }
 
@@ -1175,4 +1188,10 @@ pub struct MetaData {
     serde(default, skip_serializing_if = "Option::is_none")
   )]
   copy_trade: Option<CopyTradeConfig>,
+  /// Optional display-alias contract ID mapping (`alias_contract_id -> canonical_contract_id`).
+  #[cfg_attr(
+    feature = "serde",
+    serde(default, skip_serializing_if = "Option::is_none")
+  )]
+  contract_display_aliases: Option<BTreeMap<ContractId, ContractId>>,
 }
