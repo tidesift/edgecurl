@@ -123,7 +123,7 @@ fn rest_fx_ticker_stock_market_status_and_gateway_header_error_decode() {
     .decode(200, fx_ticker_raw, &codec)
     .unwrap();
   assert_eq!(tickers.len(), 1);
-  assert_eq!(tickers[0].contract_name(), "JPYUSDC");
+  assert_eq!(tickers[0].contract_name().as_str(), "JPYUSDC");
   assert!(tickers[0].liquidity().is_none());
 
   // Live REST getMarketStatus for a closed stock perpetual (`30000010` SPYUSDC).
@@ -177,19 +177,15 @@ fn ws_public_session_decodes_metadata_aliases_fx_liquidity_and_depth_deltas() {
     panic!("expected QuoteEvent for metadata");
   };
   assert_eq!(meta_ev.data_type(), WsDataType::Snapshot);
-  let QuoteEventPayload::Metadata(meta_items) = meta_ev.into_payload() else {
+  let QuoteEventPayload::Metadata(meta_items) = meta_ev.payload() else {
     panic!("expected Metadata payload");
   };
   assert_eq!(
-    meta_items[0].contract_list()[0]
-      .oracle_price_signed_asset_ids()
-      .as_slice(),
+    meta_items[0].contract_list()[0].oracle_price_signed_asset_ids(),
     &[Utf8Bytes::from_static("BTCUSD")]
   );
   assert_eq!(
-    meta_items[0].contract_list()[0]
-      .oracle_price_signers()
-      .as_slice(),
+    meta_items[0].contract_list()[0].oracle_price_signers(),
     &[Utf8Bytes::from_static(
       "0xb91C675E0c0Ecfd4c16f97B110376C3C224061d8"
     )]
@@ -202,7 +198,7 @@ fn ws_public_session_decodes_metadata_aliases_fx_liquidity_and_depth_deltas() {
     panic!("expected QuoteEvent for ticker.all.1s");
   };
   assert_eq!(tk_ev.data_type(), WsDataType::Changed);
-  let QuoteEventPayload::Ticker(tk_items) = tk_ev.into_payload() else {
+  let QuoteEventPayload::Ticker(tk_items) = tk_ev.payload() else {
     panic!("expected Ticker payload");
   };
   assert_eq!(tk_items[0].liquidity(), Some(&LiquidityLevel::Medium));
@@ -217,7 +213,7 @@ fn ws_public_session_decodes_metadata_aliases_fx_liquidity_and_depth_deltas() {
   let Some(WsPublicEvent::QuoteEvent(snap_ev)) = session.poll_event() else {
     panic!("expected depth Snapshot event");
   };
-  let QuoteEventPayload::Depth(snap_books) = snap_ev.into_payload() else {
+  let QuoteEventPayload::Depth(snap_books) = snap_ev.payload() else {
     panic!("expected Depth payload");
   };
   assert_eq!(snap_books[0].depth_type(), DepthType::Snapshot);
@@ -230,7 +226,7 @@ fn ws_public_session_decodes_metadata_aliases_fx_liquidity_and_depth_deltas() {
   let Some(WsPublicEvent::QuoteEvent(delta_ev)) = session.poll_event() else {
     panic!("expected depth Changed event");
   };
-  let QuoteEventPayload::Depth(delta_books) = delta_ev.into_payload() else {
+  let QuoteEventPayload::Depth(delta_books) = delta_ev.payload() else {
     panic!("expected Depth payload");
   };
   assert_eq!(delta_books[0].depth_type(), DepthType::Changed);

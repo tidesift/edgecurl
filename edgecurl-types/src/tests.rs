@@ -1890,9 +1890,7 @@ mod serde_wire_tests {
       .unwrap_metadata();
     assert_eq!(ws_meta.len(), 1);
     assert_eq!(
-      ws_meta[0].contract_list()[0]
-        .oracle_price_signed_asset_ids()
-        .as_slice(),
+      ws_meta[0].contract_list()[0].oracle_price_signed_asset_ids(),
       &[Utf8Bytes::from_static("BTCUSD")]
     );
     assert_eq!(
