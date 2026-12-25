@@ -361,11 +361,12 @@ fn http_clients_sync_async_accessors_signing_codecs_and_errors() {
 
   let st = sync_client
     .execute_with_codec(&GetServerTime::new(), &DefaultJsonCodec::default())
-    .unwrap();
+    .unwrap()
+    .into_body();
   assert_eq!(st.time_millis(), TimestampMs::new(1_797_304_285_430));
   let dec_err = sync_client.execute(&GetServerTime::new()).unwrap_err();
   assert!(dec_err.is_decode());
-  assert!(!dec_err.to_string().is_empty());
+  assert!(dec_err.to_string().contains("(HTTP 200)"));
 
   sync_client.execute(&lev_op).unwrap();
   assert!(sync_client.execute(&bad_lev_op).unwrap_err().is_encode());
@@ -373,7 +374,8 @@ fn http_clients_sync_async_accessors_signing_codecs_and_errors() {
   // execute_signed works on both public and private operations.
   let st_signed = sync_client
     .execute_signed(&GetServerTime::new(), &MockSigner::ok(), ts)
-    .unwrap();
+    .unwrap()
+    .into_body();
   assert_eq!(st_signed.time_millis(), TimestampMs::new(1_797_304_285_430));
   sync_client
     .execute_signed_with_codec(&lev_op, &MockSigner::ok(), ts, &DefaultJsonCodec::default())
@@ -427,7 +429,8 @@ fn http_clients_sync_async_accessors_signing_codecs_and_errors() {
 
   let st2 =
     block_on(async_client.execute_with_codec(&GetServerTime::new(), &DefaultJsonCodec::default()))
-      .unwrap();
+      .unwrap()
+      .into_body();
   assert_eq!(st2.time_millis(), TimestampMs::new(1_797_304_285_430));
   assert!(
     block_on(async_client.execute(&GetServerTime::new()))

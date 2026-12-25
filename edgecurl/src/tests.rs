@@ -8,6 +8,7 @@ fn version_is_non_empty() {
 #[cfg(all(feature = "std", feature = "transport", feature = "serde"))]
 mod transport_tests {
   use core::{
+    error::Error as _,
     fmt,
     future::Future,
     pin::Pin,
@@ -17,15 +18,15 @@ mod transport_tests {
   use std::{collections::VecDeque, sync::Mutex};
 
   use edgecurl_proto::{
-    EdgeXTransportSigner, EndpointOptions, Environment, HttpMethod, SigningError,
-    TransportSignRequest, WsPrivateEvent, WsPublicEvent,
+    DecodeError, EdgeXTransportSigner, EndpointOptions, Environment, HttpMethod, RateLimitHeaders,
+    SigningError, TransportSignRequest, WsPrivateEvent, WsPublicEvent,
     http::{
       account::PostUpdateLeverageSetting, asset::PostGetFeeByAssetFlow, public::GetServerTime,
     },
     network::{API_KEY_HEADER, PASSPHRASE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
   };
   use edgecurl_types::{
-    AccountId, ContractId, Decimal, DepthLevel, EvmAddress, TimestampMs, Utf8Bytes,
+    AccountId, ContractId, Decimal, DepthLevel, EvmAddress, ResponseCode, TimestampMs, Utf8Bytes,
     rest::private::{
       account::UpdateLeverageRequest,
       asset::{AssetFlowAttemptRequest, UnifiedAssetAttempt},
@@ -36,11 +37,15 @@ mod transport_tests {
     AsyncHttpTransport, AsyncWsConnector, AsyncWsTransport, BoxHttpFuture, BoxWsFuture,
     RawHttpRequest, RawHttpResponse, ResolvedWsConnectOptions, SyncHttpTransport, SyncWsConnector,
     SyncWsTransport, WsFrame,
-    http_types::{HeaderMap, StatusCode, Version},
+    http_types::{
+      HeaderMap, HeaderName, HeaderValue, StatusCode, Version,
+      header::{CONTENT_TYPE, RETRY_AFTER, SET_COOKIE},
+    },
   };
 
   use crate::{
-    http::{AsyncHttpClient, SyncHttpClient},
+    FailedResponse,
+    http::{AsyncHttpClient, HttpClientError, SyncHttpClient},
     ws::{
       AsyncWsPrivateClient, AsyncWsPublicClient, SyncWsPrivateClient, SyncWsPublicClient,
       WsClientOptions,
@@ -148,11 +153,23 @@ mod transport_tests {
   }
 
   fn raw_response(status: u16, body: &[u8]) -> RawHttpResponse {
+    raw_response_with_headers(status, HeaderMap::new(), body)
+  }
+
+  fn raw_response_with_headers(status: u16, headers: HeaderMap, body: &[u8]) -> RawHttpResponse {
     RawHttpResponse::new(
       StatusCode::from_u16(status).unwrap(),
       Version::HTTP_11,
-      HeaderMap::new(),
+      headers,
       body.to_vec(),
+    )
+  }
+
+  fn parse_header_map(headers: &HeaderMap) -> RateLimitHeaders {
+    RateLimitHeaders::parse(
+      headers
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?))),
     )
   }
 
@@ -164,8 +181,12 @@ mod transport_tests {
       Err(MockErr("connection refused")),
     ]);
     let client = SyncHttpClient::official(Environment::Mainnet, mock);
-    let st = client.execute(&GetServerTime::new()).unwrap();
-    assert_eq!(st.time_millis(), TimestampMs::new(1_797_304_285_430));
+    let st_resp = client.execute(&GetServerTime::new()).unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    assert_eq!(
+      st_resp.into_body().time_millis(),
+      TimestampMs::new(1_797_304_285_430)
+    );
 
     let err = client.execute(&GetServerTime::new()).unwrap_err();
     assert!(err.is_transport());
@@ -218,14 +239,15 @@ mod transport_tests {
 
     let fut = auth_client.execute(&lev_op);
     assert_send(&fut);
-    block_on(fut).unwrap();
+    assert_eq!(block_on(fut).unwrap().status(), StatusCode::OK);
 
     let fee = block_on(auth_client.execute_signed(
       &fee_op,
       &StubSigner::default(),
       TimestampMs::new(1_773_302_047_172),
     ))
-    .unwrap();
+    .unwrap()
+    .into_body();
     assert_eq!(fee.fee(), Decimal::from_str_exact("1.25").unwrap());
 
     let reqs = auth_client.transport().take_requests();
@@ -253,6 +275,264 @@ mod transport_tests {
     assert!(!dbg.contains("edgex-secret-key"));
     assert!(!dbg.contains("edgex-secret-passphrase"));
     assert!(!dbg.contains("0123456789abcdefdeadbeef"));
+  }
+
+  fn build_whole_answer_fixtures() -> Vec<Result<RawHttpResponse, MockErr>> {
+    let mut h429 = HeaderMap::new();
+    h429.insert(RETRY_AFTER, HeaderValue::from_static("12"));
+    h429.insert(
+      HeaderName::from_static("x-ratelimit-limit"),
+      HeaderValue::from_static("1200"),
+    );
+    h429.insert(
+      HeaderName::from_static("x-ratelimit-remaining"),
+      HeaderValue::from_static("0"),
+    );
+    h429.insert(
+      HeaderName::from_static("x-ratelimit-reset"),
+      HeaderValue::from_static("1797304300"),
+    );
+    h429.insert(SET_COOKIE, HeaderValue::from_static("session=top-secret"));
+    let body_429 = br#"{"code":"RATE_LIMIT_EXCEEDED","data":null,"errorParam":null,"msg":"too many requests","requestTime":"1797304285430","responseTime":"1797304285431","traceId":"tr-429"}"#;
+
+    let mut h202 = HeaderMap::new();
+    h202.insert(
+      CONTENT_TYPE,
+      HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h202.insert(
+      HeaderName::from_static("x-waf-action"),
+      HeaderValue::from_static("challenge"),
+    );
+    let body_202 = b"<!doctype html><html><body>challenge</body></html>";
+
+    let mut h200_html = HeaderMap::new();
+    h200_html.insert(
+      CONTENT_TYPE,
+      HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h200_html.insert(
+      HeaderName::from_static("x-edge-proxy"),
+      HeaderValue::from_static("interstitial"),
+    );
+    let body_200_html = b"<!doctype html><html><body>maintenance</body></html>";
+
+    let mut h403 = HeaderMap::new();
+    h403.insert(
+      CONTENT_TYPE,
+      HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h403.insert(
+      HeaderName::from_static("x-blocked-by"),
+      HeaderValue::from_static("waf"),
+    );
+    let body_403 = b"<!doctype html><html><body>403 Forbidden</body></html>";
+
+    let mut h200_ok = HeaderMap::new();
+    h200_ok.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    h200_ok.insert(
+      HeaderName::from_static("x-ratelimit-limit"),
+      HeaderValue::from_static("1200"),
+    );
+    h200_ok.insert(
+      HeaderName::from_static("x-ratelimit-remaining"),
+      HeaderValue::from_static("1185"),
+    );
+    h200_ok.insert(
+      HeaderName::from_static("x-ratelimit-reset"),
+      HeaderValue::from_static("1797304300"),
+    );
+    let body_200_ok = br#"{"code":"SUCCESS","data":{"timeMillis":"1797304285430"},"errorParam":null,"msg":null,"requestTime":"1797304285430","responseTime":"1797304285430","traceId":""}"#;
+
+    vec![
+      Ok(raw_response_with_headers(429, h429, body_429)),
+      Ok(raw_response_with_headers(202, h202, body_202)),
+      Ok(raw_response_with_headers(200, h200_html, body_200_html)),
+      Ok(raw_response_with_headers(403, h403, body_403)),
+      Ok(raw_response_with_headers(200, h200_ok, body_200_ok)),
+    ]
+  }
+
+  fn assert_429_failed(err: HttpClientError<MockErr>) {
+    assert!(err.is_decode());
+    assert!(err.to_string().contains("(HTTP 429)"));
+    assert!(err.source().is_some());
+    let dbg = format!("{err:?}");
+    assert!(!dbg.contains("top-secret"));
+    assert!(dbg.contains("<redacted>"));
+    assert!(dbg.contains("body_len:"));
+    assert!(!dbg.contains("requestTime"));
+
+    let HttpClientError::Decode(failed) = err else {
+      panic!("expected HttpClientError::Decode, got {err:?}");
+    };
+    let _: &FailedResponse<DecodeError> = &failed;
+    let _: &crate::http::FailedResponse<DecodeError> = &failed;
+    let _: &crate::transport::FailedResponse<DecodeError> = &failed;
+    assert!(failed.source().is_some());
+    assert_eq!(failed.response().status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(failed.response().status_code(), 429);
+    assert_eq!(
+      failed.response().retry_after(),
+      Some(Duration::from_secs(12))
+    );
+    let rl = parse_header_map(failed.response().headers());
+    assert_eq!(rl.limit(), Some(1_200));
+    assert_eq!(rl.remaining(), Some(0));
+    assert_eq!(rl.reset(), Some(1_797_304_300));
+    assert_eq!(rl.retry_after(), Some(Duration::from_secs(12)));
+    assert!(
+      failed
+        .response()
+        .body()
+        .starts_with(br#"{"code":"RATE_LIMIT_EXCEEDED""#)
+    );
+
+    let DecodeError::Api(api) = failed.error() else {
+      panic!("expected DecodeError::Api, got {:?}", failed.error());
+    };
+    assert_eq!(api.status(), 429);
+    assert!(api.is_rate_limit());
+    assert_eq!(api.code(), &ResponseCode::RateLimitExceeded);
+    assert_eq!(api.msg(), Some("too many requests"));
+    assert_eq!(api.trace_id(), Some("tr-429"));
+
+    let (inner_err, raw) = failed.into_parts();
+    assert!(inner_err.is_api());
+    assert_eq!(raw.status_code(), 429);
+  }
+
+  fn assert_html_failed(
+    err: HttpClientError<MockErr>,
+    expected_status: StatusCode,
+    expected_header: (&str, &str),
+    expected_body: &[u8],
+    expect_json_error: bool,
+  ) {
+    let HttpClientError::Decode(failed) = err else {
+      panic!("expected HttpClientError::Decode, got {err:?}");
+    };
+    if expect_json_error {
+      assert!(failed.error().is_json());
+    } else {
+      assert!(failed.error().is_http_status());
+    }
+    assert_eq!(failed.response().status(), expected_status);
+    assert_eq!(
+      failed.response().headers().get(CONTENT_TYPE).unwrap(),
+      "text/html; charset=utf-8"
+    );
+    assert_eq!(
+      failed.response().headers().get(expected_header.0).unwrap(),
+      expected_header.1
+    );
+    assert_eq!(failed.response().body(), expected_body);
+  }
+
+  #[test]
+  fn sync_http_client_keeps_whole_response_on_success_and_failure() {
+    let client = SyncHttpClient::official(
+      Environment::Mainnet,
+      MockHttp::new(build_whole_answer_fixtures()),
+    );
+    let op = GetServerTime::new();
+
+    // 429 with Retry-After + edgeX RATE_LIMIT_EXCEEDED body.
+    assert_429_failed(client.execute(&op).unwrap_err());
+
+    // 202 with HTML challenge page.
+    assert_html_failed(
+      client.execute(&op).unwrap_err(),
+      StatusCode::ACCEPTED,
+      ("x-waf-action", "challenge"),
+      b"<!doctype html><html><body>challenge</body></html>",
+      true,
+    );
+
+    // 200 with HTML maintenance page.
+    assert_html_failed(
+      client.execute(&op).unwrap_err(),
+      StatusCode::OK,
+      ("x-edge-proxy", "interstitial"),
+      b"<!doctype html><html><body>maintenance</body></html>",
+      true,
+    );
+
+    // 403 with HTML firewall page.
+    assert_html_failed(
+      client.execute(&op).unwrap_err(),
+      StatusCode::FORBIDDEN,
+      ("x-blocked-by", "waf"),
+      b"<!doctype html><html><body>403 Forbidden</body></html>",
+      false,
+    );
+
+    // 200 success preserving edgeX rate-limit headers and decoded payload.
+    let resp = client.execute(&op).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.version(), Version::HTTP_11);
+    assert_eq!(resp.headers().get("x-ratelimit-remaining").unwrap(), "1185");
+    let rl = parse_header_map(resp.headers());
+    assert_eq!(rl.limit(), Some(1_200));
+    assert_eq!(rl.remaining(), Some(1_185));
+    assert_eq!(rl.reset(), Some(1_797_304_300));
+    assert_eq!(
+      resp.into_body().time_millis(),
+      TimestampMs::new(1_797_304_285_430)
+    );
+  }
+
+  #[test]
+  fn async_http_client_keeps_whole_response_on_success_and_failure() {
+    let client = AsyncHttpClient::official(
+      Environment::Mainnet,
+      MockHttp::new(build_whole_answer_fixtures()),
+    );
+    let op = GetServerTime::new();
+
+    // 429 with Retry-After + edgeX RATE_LIMIT_EXCEEDED body.
+    assert_429_failed(block_on(client.execute(&op)).unwrap_err());
+
+    // 202 with HTML challenge page.
+    assert_html_failed(
+      block_on(client.execute(&op)).unwrap_err(),
+      StatusCode::ACCEPTED,
+      ("x-waf-action", "challenge"),
+      b"<!doctype html><html><body>challenge</body></html>",
+      true,
+    );
+
+    // 200 with HTML maintenance page.
+    assert_html_failed(
+      block_on(client.execute(&op)).unwrap_err(),
+      StatusCode::OK,
+      ("x-edge-proxy", "interstitial"),
+      b"<!doctype html><html><body>maintenance</body></html>",
+      true,
+    );
+
+    // 403 with HTML firewall page.
+    assert_html_failed(
+      block_on(client.execute(&op)).unwrap_err(),
+      StatusCode::FORBIDDEN,
+      ("x-blocked-by", "waf"),
+      b"<!doctype html><html><body>403 Forbidden</body></html>",
+      false,
+    );
+
+    // 200 success preserving edgeX rate-limit headers and decoded payload.
+    let resp = block_on(client.execute(&op)).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.version(), Version::HTTP_11);
+    assert_eq!(resp.headers().get("x-ratelimit-remaining").unwrap(), "1185");
+    let rl = parse_header_map(resp.headers());
+    assert_eq!(rl.limit(), Some(1_200));
+    assert_eq!(rl.remaining(), Some(1_185));
+    assert_eq!(rl.reset(), Some(1_797_304_300));
+    assert_eq!(
+      resp.into_body().time_millis(),
+      TimestampMs::new(1_797_304_285_430)
+    );
   }
 
   struct MockWs {

@@ -9,6 +9,12 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+### Breaking
+
+- Preserve the full HTTP response across `SyncHttpClient` and `AsyncHttpClient` (`edgecurl::http`):
+  - `execute`, `execute_with_codec`, `execute_signed`, and `execute_signed_with_codec` now return `Result<http::Response<Op::Response>, HttpClientError<T::Error>>` via `RawHttpResponse::decode_with` (call `.into_body()` for the decoded payload while retaining HTTP status, version, and response headers); `send_encoded` is unchanged.
+  - `HttpClientError::Decode` now holds `FailedResponse<DecodeError>` (with `#[from]`) instead of a bare `DecodeError`, preserving HTTP status, version, headers (`Retry-After`, rate-limit headers), and raw body bytes on decode failures. Re-export `FailedResponse` from `edgecurl::http` and `edgecurl`.
+
 ### Added
 
 - Initialize the three-crate `edgecurl` workspace (`edgecurl-types`, `edgecurl-proto`, `edgecurl`) and CI workflows.

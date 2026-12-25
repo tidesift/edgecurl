@@ -14,12 +14,15 @@ use edgecurl_proto::{
 use edgecurl_proto::{DefaultJsonCodec, HttpOperation, JsonCodec, sign_transport_request};
 #[cfg(feature = "serde")]
 use edgecurl_types::TimestampMs;
+pub use tidecurl_transport::FailedResponse;
 #[cfg(any(feature = "ureq", feature = "reqwest"))]
 use tidecurl_transport::HttpClientOptions;
 #[cfg(feature = "reqwest")]
 use tidecurl_transport::ReqwestTransport;
 #[cfg(feature = "ureq")]
 use tidecurl_transport::UreqTransport;
+#[cfg(feature = "serde")]
+use tidecurl_transport::http_types::Response;
 use tidecurl_transport::{
   AsyncHttpTransport, HttpOptionsError, RawHttpRequest, RawHttpResponse, SyncHttpTransport,
   http_types::header::CONTENT_TYPE,
@@ -56,8 +59,11 @@ pub enum HttpClientError<E> {
   Transport(#[source] E),
 
   /// Decoding the HTTP response status or body failed.
+  ///
+  /// Holds a [`FailedResponse`] wrapping [`DecodeError`] so callers retain the full HTTP status,
+  /// version, response headers, and raw body bytes alongside the protocol error.
   #[error("failed to decode edgeX HTTP response: {0}")]
-  Decode(#[from] DecodeError),
+  Decode(#[from] FailedResponse<DecodeError>),
 }
 
 #[cfg(feature = "serde")]
@@ -240,7 +246,9 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
   }
 
   /// Encodes, optionally HMAC-signs (using the configured transport signer), transmits, and
-  /// decodes a typed [`HttpOperation`] using the default JSON codec.
+  /// decodes a typed [`HttpOperation`] using the default JSON codec, returning an
+  /// [`http::Response`](Response) carrying the HTTP status, version, response headers, and decoded
+  /// payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -249,12 +257,14 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
   pub fn execute<Op: HttpOperation>(
     &self,
     operation: &Op,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     self.execute_with_codec(operation, &DefaultJsonCodec::default())
   }
 
   /// Encodes, optionally HMAC-signs (using the configured transport signer), transmits, and
-  /// decodes a typed [`HttpOperation`] using a custom [`JsonCodec`].
+  /// decodes a typed [`HttpOperation`] using a custom [`JsonCodec`], returning an
+  /// [`http::Response`](Response) carrying the HTTP status, version, response headers, and decoded
+  /// payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -264,7 +274,7 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
     &self,
     operation: &Op,
     codec: &C,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     let encoded = operation.encode(codec)?;
     let auth = if encoded.requires_hmac() {
       let signer = self
@@ -277,11 +287,13 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
       None
     };
     let response = self.send_encoded(&encoded, auth.as_ref())?;
-    Ok(operation.decode(response.status_code(), response.body(), codec)?)
+    Ok(response.decode_with(|raw| operation.decode(raw.status_code(), raw.body(), codec))?)
   }
 
   /// Encodes, signs with an explicit `signer` and `timestamp` when required, transmits, and
-  /// decodes a typed [`HttpOperation`] using the default JSON codec.
+  /// decodes a typed [`HttpOperation`] using the default JSON codec, returning an
+  /// [`http::Response`](Response) carrying the HTTP status, version, response headers, and decoded
+  /// payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -292,12 +304,14 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
     operation: &Op,
     signer: &S,
     timestamp: TimestampMs,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     self.execute_signed_with_codec(operation, signer, timestamp, &DefaultJsonCodec::default())
   }
 
   /// Encodes, signs with an explicit `signer` and `timestamp` when required, transmits, and
-  /// decodes a typed [`HttpOperation`] using a custom [`JsonCodec`].
+  /// decodes a typed [`HttpOperation`] using a custom [`JsonCodec`], returning an
+  /// [`http::Response`](Response) carrying the HTTP status, version, response headers, and decoded
+  /// payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -313,7 +327,7 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
     signer: &S,
     timestamp: TimestampMs,
     codec: &C,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     let encoded = operation.encode(codec)?;
     let auth = if encoded.requires_hmac() {
       let sign_req = encoded.to_transport_sign_request(timestamp, codec)?;
@@ -322,7 +336,7 @@ impl<T: SyncHttpTransport> SyncHttpClient<T> {
       None
     };
     let response = self.send_encoded(&encoded, auth.as_ref())?;
-    Ok(operation.decode(response.status_code(), response.body(), codec)?)
+    Ok(response.decode_with(|raw| operation.decode(raw.status_code(), raw.body(), codec))?)
   }
 }
 
@@ -470,7 +484,9 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
   }
 
   /// Encodes, optionally HMAC-signs (using the configured transport signer), transmits
-  /// asynchronously, and decodes a typed [`HttpOperation`] using the default JSON codec.
+  /// asynchronously, and decodes a typed [`HttpOperation`] using the default JSON codec, returning
+  /// an [`http::Response`](Response) carrying the HTTP status, version, response headers, and
+  /// decoded payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -479,14 +495,16 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
   pub async fn execute<Op: HttpOperation>(
     &self,
     operation: &Op,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     self
       .execute_with_codec(operation, &DefaultJsonCodec::default())
       .await
   }
 
   /// Encodes, optionally HMAC-signs (using the configured transport signer), transmits
-  /// asynchronously, and decodes a typed [`HttpOperation`] using a custom [`JsonCodec`].
+  /// asynchronously, and decodes a typed [`HttpOperation`] using a custom [`JsonCodec`], returning
+  /// an [`http::Response`](Response) carrying the HTTP status, version, response headers, and
+  /// decoded payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -496,7 +514,7 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
     &self,
     operation: &Op,
     codec: &C,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     let encoded = operation.encode(codec)?;
     let auth = if encoded.requires_hmac() {
       let signer = self
@@ -509,11 +527,13 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
       None
     };
     let response = self.send_encoded(&encoded, auth.as_ref()).await?;
-    Ok(operation.decode(response.status_code(), response.body(), codec)?)
+    Ok(response.decode_with(|raw| operation.decode(raw.status_code(), raw.body(), codec))?)
   }
 
   /// Encodes, signs with an explicit `signer` and `timestamp` when required, transmits
-  /// asynchronously, and decodes a typed [`HttpOperation`] using the default JSON codec.
+  /// asynchronously, and decodes a typed [`HttpOperation`] using the default JSON codec, returning
+  /// an [`http::Response`](Response) carrying the HTTP status, version, response headers, and
+  /// decoded payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -524,14 +544,16 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
     operation: &Op,
     signer: &S,
     timestamp: TimestampMs,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     self
       .execute_signed_with_codec(operation, signer, timestamp, &DefaultJsonCodec::default())
       .await
   }
 
   /// Encodes, signs with an explicit `signer` and `timestamp` when required, transmits
-  /// asynchronously, and decodes a typed [`HttpOperation`] using a custom [`JsonCodec`].
+  /// asynchronously, and decodes a typed [`HttpOperation`] using a custom [`JsonCodec`], returning
+  /// an [`http::Response`](Response) carrying the HTTP status, version, response headers, and
+  /// decoded payload (`.into_body()`).
   #[cfg(feature = "serde")]
   #[cfg_attr(
     docsrs,
@@ -547,7 +569,7 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
     signer: &S,
     timestamp: TimestampMs,
     codec: &C,
-  ) -> Result<Op::Response, HttpClientError<T::Error>> {
+  ) -> Result<Response<Op::Response>, HttpClientError<T::Error>> {
     let encoded = operation.encode(codec)?;
     let auth = if encoded.requires_hmac() {
       let sign_req = encoded.to_transport_sign_request(timestamp, codec)?;
@@ -556,7 +578,7 @@ impl<T: AsyncHttpTransport> AsyncHttpClient<T> {
       None
     };
     let response = self.send_encoded(&encoded, auth.as_ref()).await?;
-    Ok(operation.decode(response.status_code(), response.body(), codec)?)
+    Ok(response.decode_with(|raw| operation.decode(raw.status_code(), raw.body(), codec))?)
   }
 }
 
