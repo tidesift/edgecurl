@@ -591,9 +591,9 @@ mod alloc_tests {
     AccountStatus, ApiError, ApiResponse, CensorStatus, ClientOrderId, ClientTransferId, CoinName,
     CollateralTransactionType, ContractId, ContractName, Decimal, DepthLevel, EnvelopeError,
     EvmAddress, HexData, InvalidEvmAddressError, InvalidHexDataError, KlineInterval,
-    KlinePriceType, OrderStatus, OrderType, PageData, PageOffset, PositionTransactionType,
-    ResponseCode, SessionId, ThinVec, TicketId, TimeInForce, TimestampMs, TransferReason,
-    TransferStatus, Utf8Bytes, WsTradeEventKind,
+    KlinePriceType, LiquidityLevel, OrderStatus, OrderType, PageData, PageOffset,
+    PositionTransactionType, ResponseCode, SessionId, ThinVec, TicketId, TimeInForce, TimestampMs,
+    TransferReason, TransferStatus, Utf8Bytes, WsTradeEventKind,
     rest::private::asset::{SubmitAssetFlowRequest, UnifiedAssetAttempt},
     ws::{
       PRIVATE_WS_PATH, PUBLIC_WS_PATH, WS_MAINNET_BASE_URL, WsChannel, WsClientMessage, WsPing,
@@ -843,6 +843,7 @@ mod alloc_tests {
       ResponseCode::Success,
       ResponseCode::InvalidParameter,
       ResponseCode::GatewayParamInvalid,
+      ResponseCode::GatewayHeaderRequired,
       ResponseCode::AccountNotFound,
       ResponseCode::InsufficientBalance,
       ResponseCode::OrderNotFound,
@@ -851,6 +852,15 @@ mod alloc_tests {
       ResponseCode::Other(Utf8Bytes::from_static("X_CODE")),
     ] {
       assert_eq!(ResponseCode::from(v.as_str()), v);
+    }
+
+    for v in [
+      LiquidityLevel::High,
+      LiquidityLevel::Medium,
+      LiquidityLevel::Low,
+      LiquidityLevel::Other(Utf8Bytes::from_static("X_LIQ")),
+    ] {
+      assert_eq!(LiquidityLevel::from(v.as_str()), v);
     }
 
     for v in [
@@ -1121,9 +1131,9 @@ mod serde_wire_tests {
   use crate::{
     AccountId, ApiResponse, ClientOrderId, ClientTransferId, CoinId, ContractId, Decimal,
     DepthLevel, DepthType, Empty, EnvelopeError, EvmAddress, FillDirection, HexData, HexU64,
-    HexU128, KlineInterval, KlinePriceType, MarginMode, Nonce, OrderId, OrderSide, OrderStatus,
-    OrderType, PageData, ResponseCode, ResponseEnvelope, SessionId, ThinVec, TimeInForce,
-    TimestampMs, TimestampSec, TransferReason, TransferStatus, Utf8Bytes, WsDataType,
+    HexU128, KlineInterval, KlinePriceType, LiquidityLevel, MarginMode, Nonce, OrderId, OrderSide,
+    OrderStatus, OrderType, PageData, ResponseCode, ResponseEnvelope, SessionId, ThinVec,
+    TimeInForce, TimestampMs, TimestampSec, TransferReason, TransferStatus, Utf8Bytes, WsDataType,
     WsTradeEventKind,
     rest::{
       meta::{MetaData, ServerTime},
@@ -1302,7 +1312,8 @@ mod serde_wire_tests {
           "selectableContracts":["30000001"],"showFollowerCount":true,
           "slippageMax":"5","slippageMin":"0.1",
           "tradingKeyPermissions":"0x20","tradingSignerPermissions":"0x7a"
-        }
+        },
+        "contractDisplayAliases":{"40000001":"30000001","40000002":"30000002"}
       },
       "errorParam":null,"msg":null,"requestTime":"1797304286064","responseTime":"1797304286067","traceId":""
     }"#;
@@ -1336,6 +1347,15 @@ mod serde_wire_tests {
     assert!(chains[1].cctp_vault_relayer().is_none());
     assert_eq!(meta.campaign().unwrap().reward_coin_list().len(), 1);
     assert!(meta.copy_trade().unwrap().default_max_slippage().is_none());
+    let aliases = meta.contract_display_aliases().unwrap();
+    assert_eq!(
+      aliases.get(&ContractId::new(40_000_001)),
+      Some(&ContractId::new(30_000_001))
+    );
+    assert_eq!(
+      aliases.get(&ContractId::new(40_000_002)),
+      Some(&ContractId::new(30_000_002))
+    );
   }
 
   #[test]
@@ -1844,6 +1864,47 @@ mod serde_wire_tests {
       Some(Decimal::from_str_exact("45343.7").unwrap())
     );
     assert_eq!(tickers[0].market_open(), Some(true));
+    assert!(tickers[0].liquidity().is_none());
+
+    let fx_ticker_snap = r#"{"type":"quote-event","channel":"ticker.all.1s","content":{"channel":"ticker.all.1s","data":[{"bestAskPrice":"0","bestBidPrice":"0","close":"0.006445","contractId":"30000161","contractName":"JPYUSDC","endTime":"1798209900000","fundingRate":"0.00029879","fundingTime":"1798200000000","high":"0.006445","highTime":"1789563141860","indexPrice":"0.006186972840634292","lastPrice":"0.006445","liquidity":"MEDIUM","low":"0.006445","lowTime":"1789563141860","markPrice":"0.006186727104163828","marketOpen":true,"nextFundingTime":"1798214400000","open":"0.006445","openInterest":"0","oraclePrice":"0.006186727104163828","priceChange":"-0.000042","priceChangePercent":"-0.006474","size":"0","startTime":"1798121700000","trades":"0","value":"0"}],"dataType":"Snapshot"}}"#;
+    let fx_tickers = serde_json::from_str::<WsPublicMessage>(fx_ticker_snap)
+      .unwrap()
+      .unwrap_quote_event()
+      .into_payload()
+      .unwrap_ticker();
+    assert_eq!(fx_tickers[0].liquidity(), Some(&LiquidityLevel::Medium));
+    assert_eq!(
+      serde_json::to_string(&LiquidityLevel::High).unwrap(),
+      r#""HIGH""#
+    );
+    assert_eq!(
+      serde_json::from_str::<LiquidityLevel>(r#""LOW""#).unwrap(),
+      LiquidityLevel::Low
+    );
+
+    let ws_metadata_snap = r#"{"type":"quote-event","channel":"metadata","content":{"channel":"metadata","data":[{"coinList":[{"assetId":"0x2ce625e94458d39dd0bf3b45a843544dd4a14b8169045a3a3d15aa564b936c5","coinId":"1000","coinName":"USDC","iconUrl":"https://static.edgex.exchange/icons/coin/USDC.png","resolution":"0xf4240","showStepSize":"0.0001","stepSize":"0.000001"}],"contractList":[{"baseCoinId":"1001","contractId":"30000001","contractName":"BTCUSDC","defaultLeverage":"10","defaultMakerFeeRate":"0.0004","defaultTakerFeeRate":"0.00045","displayDigitMerge":"0.1,1,5,10","displayHotIcon":true,"displayMaxLeverage":"100","displayMinLeverage":"1","displayNewIcon":false,"enableBoosterCredit":true,"enableDisplay":true,"enableOpenPosition":true,"enableTrade":true,"fundingImpactMarginNotional":"10","fundingInterestRate":"0.0003","fundingMaxRate":"0.002","fundingMinRate":"-0.002","fundingRateIntervalMin":"240","liquidateFeeRate":"0.01","matchServerName":"edgex-match-server","maxOrderBuyPriceRatio":"0.05","maxOrderSize":"100","maxPositionSize":"300","minOrderSellPriceRatio":"0.05","minOrderSize":"0.001","oraclePriceQuorum":"0x1","oraclePriceSignedAssetId":["BTCUSD"],"oraclePriceSigner":["0xb50cbeba205ddb685db2497eaea07f31a18a53ad"],"quoteCoinId":"1000","resolution":"0x2540be400","riskTierList":[{"maintenanceMarginRate":"0.005","maxLeverage":"100","positionValueUpperBound":"1000000","risk":"21474836","tier":1,"upperBound":"4294967296000000000000"}],"stepSize":"0.001","syntheticAssetId":"0x425443322d31300000000000000000","tickSize":"0.1","tpslSpreadProtectionThreshold":"0.05"}],"global":{"appEnv":"mainnet","appName":"edgeX","appOnlySignOn":"https://pro.edgex.exchange","boosterRatio":"1","chainId":"0xd0f","collateralCoin":{"assetId":"0x2ce625e94458d39dd0bf3b45a843544dd4a14b8169045a3a3d15aa564b936c5","coinId":"1000","coinName":"USDC","iconUrl":"https://static.edgex.exchange/icons/coin/USDC.png","resolution":"0xf4240","showStepSize":"0.0001","stepSize":"0.000001"},"contractAddress":"0xeeb3fb05cca17745cbdf193a9b16537efb68fac8","fastWithdrawAccountId":"0","fastWithdrawAccountL2Key":"0x0","fastWithdrawMaxAmount":"0","fastWithdrawRegistryAddress":"0x0000000000000000000000000000000000000000","feeAccountId":"751487024678044377","fundingValidityPeriod":86400,"isolatedMarginSignPermission":"","isolatedMarginSigner":"","maxFundingRate":12000,"ordersTreeHeight":0,"poolAccountId":"0","poolAccountL2Key":"0x0","positionsTreeHeight":0,"priceValidityPeriod":86400},"multiChain":{"chainList":[{"blockTime":"12","chain":"Edge","chainIconUrl":"https://static.edgex.exchange/icons/coin/EDGEX.png","chainId":"3343","contractAddress":"","depositGasFeeLess":false,"feeLess":false,"feeRate":"","gasLess":false,"gasToken":"ETH","minFee":"","rpcUrl":"https://edge-rpc.example.invalid","tokenList":[{"decimals":"6","fixedRate":"","iconUrl":"https://static.edgex.exchange/icons/coin/USDC.png","pullOff":false,"token":"USDC","tokenAddress":"0x98d2919b9A214E6Fa5384AC81E6864bA686Ad74c","withdrawEnable":true}],"txConfirm":"10","webTxUrl":"https://edge-explorer.example.invalid/tx/","withdrawGasFeeLess":false}]}}],"dataType":"Snapshot"}}"#;
+    let ws_meta = serde_json::from_str::<WsPublicMessage>(ws_metadata_snap)
+      .unwrap()
+      .unwrap_quote_event()
+      .into_payload()
+      .unwrap_metadata();
+    assert_eq!(ws_meta.len(), 1);
+    assert_eq!(
+      ws_meta[0].contract_list()[0].oracle_price_signed_asset_ids(),
+      &[Utf8Bytes::from_static("BTCUSD")]
+    );
+    assert_eq!(
+      ws_meta[0].contract_list()[0].oracle_price_signers().len(),
+      1
+    );
+    assert!(ws_meta[0].contract_display_aliases().is_none());
+
+    let gateway_err_raw = r#"{"code":"GATEWAY_HEADER_REQUIRED","data":null,"errorParam":null,"msg":"header required : 'X-edgeX-Api-Key'","requestTime":"1798210064824","responseTime":"1798210064824","traceId":""}"#;
+    let gateway_env: ApiResponse<Empty> = serde_json::from_str(gateway_err_raw).unwrap();
+    let EnvelopeError::Api(gateway_api) = gateway_env.into_data().unwrap_err() else {
+      panic!("expected Api error");
+    };
+    assert_eq!(gateway_api.code(), &ResponseCode::GatewayHeaderRequired);
 
     let depth_changed = r#"{"type":"quote-event","channel":"depth.30000001.15","content":{"channel":"depth.30000001.15","data":[{"asks":[{"price":"45343.7","size":"1.737"},{"price":"45345.3","size":"0"}],"bids":[{"price":"45343.0","size":"1.695"}],"contractId":"30000001","contractName":"BTCUSDC","depthType":"CHANGED","endVersion":"3613795940","level":15,"startVersion":"3613795800"}],"dataType":"changed"}}"#;
     let depth_ev = serde_json::from_str::<WsPublicMessage>(depth_changed)
@@ -2087,6 +2148,7 @@ mod serde_wire_tests {
     assert!(serde_json::from_str::<ServerTime>(r#"{"timeMillis":"1","extra":true}"#).is_err());
     assert!(serde_json::from_str::<OrderStatus>(r#""FUTURE_STATUS""#).is_err());
     assert!(serde_json::from_str::<ResponseCode>(r#""UNKNOWN_CODE""#).is_err());
+    assert!(serde_json::from_str::<LiquidityLevel>(r#""ULTRA""#).is_err());
     assert!(serde_json::from_str::<WsTradeEventKind>(r#""FUTURE_EVENT""#).is_err());
 
     // Unexpected cross-variant fields on WS frames.
@@ -2136,6 +2198,10 @@ mod serde_wire_tests {
       serde_json::to_string(&status).unwrap(),
       r#""FUTURE_STATUS""#
     );
+
+    let liq: LiquidityLevel = serde_json::from_str(r#""ULTRA""#).unwrap();
+    assert!(liq.is_other());
+    assert_eq!(serde_json::to_string(&liq).unwrap(), r#""ULTRA""#);
 
     let ws_pub: WsPublicMessage = serde_json::from_str(
       r#"{"content":{"channel":"metadata","dataType":"Snapshot","data":[],"future":true},"futureOuter":1,"type":"quote-event"}"#,

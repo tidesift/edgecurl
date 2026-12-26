@@ -1,0 +1,96 @@
+name: Live Public Wire
+
+# Zero-secret live REST and WebSocket wire verification under `strict-serde`.
+#
+# Runs against edgeX V2 Mainnet public endpoints (`https://edgex-prod-v2.edgex.exchange` and
+# `wss://edgex-quote-prod-v2.edgex.exchange/api/v1/public/ws`) to catch schema drift, new fields,
+# and WebSocket framing changes before changes are merged or released.
+#
+# Official edgeX V2 documentation publishes Mainnet hosts only; `testnet.edgex.exchange` sits
+# behind internal Cloudflare Access SSO.
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.txt'
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.txt'
+  workflow_dispatch:
+  schedule:
+    # Weekly on Sunday at 03:23 UTC to catch upstream schema drift promptly.
+    - cron: '23 3 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -C debuginfo=0 -C codegen-units=16
+  RUST_BACKTRACE: 1
+
+jobs:
+  offline-guard-and-fixtures:
+    name: offline-guard-and-fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-live-public-offline-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-live-public-offline-
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Offline coverage guard and sanitized live fixtures (strict-serde)
+        run: |
+          cargo test -p edgecurl-types --features std,strict-serde -- --nocapture
+          cargo test -p edgecurl --features std,strict-serde --test live_coverage_guard --test live_fixtures -- --nocapture
+
+  live-public:
+    name: live-public (mainnet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-live-public-mainnet-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-live-public-mainnet-
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Tier 0 — public REST & WebSocket strict-serde wire checks (mainnet)
+        run: |
+          cargo test -p edgecurl --features ureq,reqwest,tungstenite,tokio-tungstenite,strict-serde --test live_wire tier0_ -- --ignored --test-threads=1 --nocapture

@@ -45,7 +45,7 @@ pub use decimal::{Decimal, HexU64, HexU128};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use enums::{
-  AccountStatus, CensorStatus, CollateralTransactionType, OrderStatus, OrderType,
+  AccountStatus, CensorStatus, CollateralTransactionType, LiquidityLevel, OrderStatus, OrderType,
   PositionTransactionType, ResponseCode, TimeInForce, TransferReason, TransferStatus,
   WsTradeEventKind,
 };
